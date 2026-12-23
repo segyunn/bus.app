@@ -22,6 +22,11 @@ def get_last4(veh_no):
         return digits[-1][-4:]
     return str(veh_no)[-4:]
 
+# 저상버스 여부에 따라 차량 라벨 생성 (예: 1234 저상 / 1234)
+def format_bus_label(veh_no, is_low=False):
+    last4 = get_last4(veh_no)
+    return f"{last4} 저상" if is_low else last4
+
 # 노선 번호 자연 정렬용 키
 def natural_sort_key(text):
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", str(text))]
@@ -153,6 +158,41 @@ st.markdown("""
     color: #334155;
 }
 
+/* 하차 정류장 변경용 밑줄 클릭 버튼 */
+.st-key-btn_change_target button {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    color: #334155 !important;
+    text-decoration: underline !important;
+    text-underline-offset: 4px !important;
+    text-decoration-thickness: 1.5px !important;
+    font-size: 0.95rem !important;
+    font-weight: 700 !important;
+    justify-content: flex-start !important;
+}
+.st-key-btn_change_target button:hover {
+    color: var(--bus-main) !important;
+}
+
+/* 남은 정거장 / 남은 시간 표시 */
+.remain-stops {
+    font-size: 2.15rem;
+    font-weight: 800;
+    color: #0f172a;
+    line-height: 1.15;
+    margin-top: 2px;
+}
+.remain-time {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #475569;
+    margin-top: 2px;
+}
+
 /* 현재 정차 상태 박스 (가운데 정렬) */
 .stop-status-box {
     background: var(--bus-bg);
@@ -163,8 +203,22 @@ st.markdown("""
     font-weight: 700;
     padding: 13px 16px;
     border-radius: 12px;
-    margin: 8px 0 14px 0;
+    margin: 10px 0 14px 0;
 }
+
+/* 목적지 통과 안내 박스 */
+.passed-box {
+    background: #fef3c7;
+    border: 1px solid #fcd34d;
+    color: #92400e;
+    text-align: center;
+    padding: 14px 16px;
+    border-radius: 12px;
+    margin: 10px 0 14px 0;
+    line-height: 1.5;
+}
+.passed-box .passed-title { font-weight: 800; font-size: 0.98rem; }
+.passed-box .passed-stop { font-weight: 700; font-size: 0.95rem; margin-top: 2px; }
 
 /* PC / 모바일 노선도 자동 전환 */
 .svg-desktop { display: block; }
@@ -242,8 +296,11 @@ st.markdown("""
 .arrive-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
 .arrive-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
 
-/* 노선도 정류장 호버 효과 */
-.st-link { cursor: pointer; text-decoration: none; }
+/* 노선도 정류장 밑줄 완전 제거 + 호버 효과 */
+a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text, a.st-link tspan {
+    cursor: pointer;
+    text-decoration: none !important;
+}
 .st-link:hover circle.main-dot { stroke: #ef4444 !important; stroke-width: 4.5px !important; }
 .st-link:hover text.st-label { fill: #ef4444 !important; font-weight: 800 !important; }
 
@@ -407,6 +464,8 @@ st.markdown("""
     }
     .route-no { font-size: 1.35rem; }
     .route-rest { font-size: 0.88rem; }
+    .remain-stops { font-size: 1.85rem; }
+    .remain-time { font-size: 1.05rem; }
 
     .svg-desktop { display: none; }
     .svg-mobile { display: block; }
@@ -418,7 +477,7 @@ st.markdown("""
     .st-badge {
         height: 18px;
         line-height: 18px;
-        font-size: 0.6rem;
+        font-size: 0.58rem;
         padding: 0 5px;
         margin-bottom: 6px;
     }
@@ -492,8 +551,33 @@ def show_arrival_dialog(target_name, veh_no):
             st.session_state.arrival_action = None
             st.rerun(scope="app")
 
+# 하차 정류장 변경 팝업창 (다음 정차 정류장 ~ 종점)
+@st.dialog("하차 정류장 변경")
+def show_change_target_dialog(stations, cur_ord, cur_target_ord):
+    upcoming = [s for s in stations if s["ord"] > cur_ord]
+    if not upcoming:
+        st.info("변경할 수 있는 다음 정류장이 없습니다.")
+        return
+
+    st.caption("지나간 정류장은 제외하고 다음 정류장부터 종점까지 표시됩니다.")
+    with st.container(height=360):
+        for s in upcoming:
+            diff_s = s["ord"] - cur_ord
+            is_cur_target = (s["ord"] == cur_target_ord)
+            label = f"🔔 {s['name']} ({diff_s}정거장 후)" if is_cur_target else f"{s['name']} ({diff_s}정거장 후)"
+            if st.button(
+                label,
+                key=f"chg_st_{s['ord']}",
+                type="primary" if is_cur_target else "secondary",
+                use_container_width=True
+            ):
+                st.session_state.target_ord = s["ord"]
+                st.session_state.target_name = s["name"]
+                st.session_state.arrival_action = None
+                st.rerun(scope="app")
+
 # ==========================================
-# 1. 부드러운 곡선 S자 노선도 SVG
+# 1. 부드러운 곡선 S자 노선도 SVG (밑줄 제거)
 # ==========================================
 def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme, per_row, dx, dy, font_scale=1.0):
     radius = dy / 2
@@ -562,15 +646,15 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
 
         if is_picked:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="4" />'
-            label_style = f'font-weight="800" fill="#b45309" font-size="{fs_pick}"'
+            label_style = f'font-weight="800" fill="#b45309" font-size="{fs_pick}" text-decoration="none"'
             badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="{icon_size}">🔔</text>'
         elif has_bus:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="8" fill="{theme["bg"]}" stroke="{theme["main"]}" stroke-width="3.5" />'
-            label_style = f'font-weight="700" fill="{theme["main"]}" font-size="{fs_bus}"'
+            label_style = f'font-weight="700" fill="{theme["main"]}" font-size="{fs_bus}" text-decoration="none"'
             badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="{icon_size}">🚌</text>'
         else:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="6" fill="white" stroke="{theme["line"]}" stroke-width="3" />'
-            label_style = f'font-weight="500" fill="#334155" font-size="{fs_norm}"'
+            label_style = f'font-weight="500" fill="#334155" font-size="{fs_norm}" text-decoration="none"'
             badge = ""
 
         base_y = y - 16
@@ -592,7 +676,7 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
             "route": str(route_id),
             "pick": str(ord_num)
         })
-        node_group = f'<a class="st-link" href="?{qs}" target="_self"><g>{hit_area}{circle}{text_el}{badge}</g></a>'
+        node_group = f'<a class="st-link" style="text-decoration:none;" href="?{qs}" target="_self"><g>{hit_area}{circle}{text_el}{badge}</g></a>'
         nodes_svg.append(node_group)
 
     return f"""
@@ -621,9 +705,9 @@ def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city,
     st.markdown(svg_html, unsafe_allow_html=True)
 
 # ==========================================
-# 2. 지하철 스타일 일직선 진행 바 (항상 6개 정류장 + 이동 애니메이션)
+# 2. 지하철 스타일 일직선 진행 바 (저상버스 라벨 지원)
 # ==========================================
-def render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=False):
+def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, moved=False):
     n = len(stations)
     ord_to_idx = {s["ord"]: i for i, s in enumerate(stations)}
     cur_idx = ord_to_idx.get(cur_ord, 0)
@@ -655,7 +739,7 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=False):
             items.append(("dots", (skipped, show_count)))
         items.append(("st", idx_val))
 
-    bus_short = get_last4(veh_no)
+    bus_label = format_bus_label(veh_no, is_low)
     html_parts = []
     total = len(items)
     moved_dot_cls = " dot-moved" if moved else ""
@@ -677,11 +761,11 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=False):
         s_name = html.escape(stations[s_idx]["name"])
 
         if s_idx == cur_idx and s_idx == target_idx:
-            badge = f'<div class="st-badge badge-arrive">🚌 {bus_short}</div>'
+            badge = f'<div class="st-badge badge-arrive">🚌 {bus_label}</div>'
             dot = f'<div class="st-dot dot-arrive{moved_dot_cls}"></div>'
             name_cls = "st-name name-bold"
         elif s_idx == cur_idx:
-            badge = f'<div class="st-badge badge-cur">🚌 {bus_short}</div>'
+            badge = f'<div class="st-badge badge-cur">🚌 {bus_label}</div>'
             dot = f'<div class="st-dot dot-cur{moved_dot_cls}"></div>'
             name_cls = "st-name name-bold"
         elif s_idx == target_idx and diff == 1:
@@ -720,14 +804,14 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=False):
     st.markdown(f'<div class="subway-box"><div class="{track_cls}">{"".join(html_parts)}</div></div>', unsafe_allow_html=True)
 
 # ==========================================
-# 3. API 호출 함수 (전국 TAGO + 서울 TOPIS)
+# 3. API 호출 함수 (전국 TAGO + 서울 TOPIS + 도착 예정 시간)
 # ==========================================
-def call_tago_api(url, params):
+def call_tago_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
     params["_type"] = "json"
     params["numOfRows"] = 500
     try:
-        res = requests.get(url, params=params, timeout=20)
+        res = requests.get(url, params=params, timeout=timeout)
         data = res.json()
         if not isinstance(data, dict): return []
         response = data.get("response")
@@ -741,11 +825,11 @@ def call_tago_api(url, params):
     except Exception:
         return []
 
-def call_seoul_api(url, params):
+def call_seoul_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
     params["resultType"] = "json"
     try:
-        res = requests.get(url, params=params, timeout=20)
+        res = requests.get(url, params=params, timeout=timeout)
         data = res.json()
         if not isinstance(data, dict): return []
         body = data.get("msgBody")
@@ -807,18 +891,88 @@ def get_routes(city_code, bus_num):
 def get_stations(city_code, route_id):
     if city_code == "SEOUL":
         items = call_seoul_api("http://ws.bus.go.kr/api/rest/busRouteInfo/getStaionByRoute", {"busRouteId": route_id})
-        return [{"name": s.get("stationNm"), "ord": int(s.get("seq", 0))} for s in items]
+        return [
+            {
+                "name": s.get("stationNm"),
+                "ord": int(s.get("seq", 0)),
+                "st_id": str(s.get("station", ""))
+            }
+            for s in items
+        ]
     else:
         items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getRouteAcctoThrghSttnList", {"cityCode": city_code, "routeId": route_id})
-        return [{"name": s.get("nodenm"), "ord": int(s.get("nodeord", 0))} for s in items]
+        return [
+            {
+                "name": s.get("nodenm"),
+                "ord": int(s.get("nodeord", 0)),
+                "node_id": str(s.get("nodeid", ""))
+            }
+            for s in items
+        ]
 
 def get_bus_locations(city_code, route_id, station_map):
     if city_code == "SEOUL":
         items = call_seoul_api("http://ws.bus.go.kr/api/rest/buspos/getBusPosByRtid", {"busRouteId": route_id})
-        return [{"veh_no": str(b.get("plainNo", "차량정보없음")), "ord": int(b.get("sectOrd", 0)), "sttn_name": station_map.get(int(b.get("sectOrd", 0)), f"{b.get('sectOrd')}번째 정류장")} for b in items]
+        return [
+            {
+                "veh_no": str(b.get("plainNo", "차량정보없음")),
+                "ord": int(b.get("sectOrd", 0)),
+                "sttn_name": station_map.get(int(b.get("sectOrd", 0)), f"{b.get('sectOrd')}번째 정류장"),
+                "is_low": str(b.get("busType", "")) == "1"
+            }
+            for b in items
+        ]
     else:
         items = call_tago_api("http://apis.data.go.kr/1613000/BusLcInfoInqireService/getRouteAcctoBusLcList", {"cityCode": city_code, "routeId": route_id})
-        return [{"veh_no": str(b.get("vehicleno", "차량정보없음")), "ord": int(b.get("nodeord", 0)), "sttn_name": b.get("nodenm", "")} for b in items]
+        return [
+            {
+                "veh_no": str(b.get("vehicleno", "차량정보없음")),
+                "ord": int(b.get("nodeord", 0)),
+                "sttn_name": b.get("nodenm", ""),
+                "is_low": "저상" in str(b.get("vehicletp", ""))
+            }
+            for b in items
+        ]
+
+# 목표 정류장 기준 도착 예정 시간(분) 조회
+def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
+    if not target_station or diff <= 0:
+        return None
+    try:
+        if city_code == "SEOUL":
+            st_id = target_station.get("st_id", "")
+            if not st_id:
+                return None
+            items = call_seoul_api(
+                "http://ws.bus.go.kr/api/rest/arrive/getArrInfoByRoute",
+                {"stId": st_id, "busRouteId": route_id, "ord": str(target_station["ord"])},
+                timeout=5
+            )
+            for item in items:
+                for slot in ("1", "2"):
+                    plain = str(item.get(f"plainNo{slot}", "")).strip()
+                    sec_val = item.get(f"traTime{slot}")
+                    if sec_val and str(sec_val).isdigit() and int(sec_val) > 0:
+                        if plain and (plain == veh_no or get_last4(plain) == get_last4(veh_no)):
+                            return max(1, round(int(sec_val) / 60))
+        else:
+            node_id = target_station.get("node_id", "")
+            if not node_id:
+                return None
+            items = call_tago_api(
+                "http://apis.data.go.kr/1613000/ArvlInfoInqireService/getSttnAcctoSpcifyRouteBusArvlPrearngeInfoList",
+                {"cityCode": city_code, "nodeId": node_id, "routeId": route_id},
+                timeout=5
+            )
+            for item in items:
+                prev_cnt = item.get("arrprevstationcnt")
+                arr_sec = item.get("arrtime")
+                if prev_cnt is not None and arr_sec is not None:
+                    if int(prev_cnt) == diff and int(arr_sec) > 0:
+                        return max(1, round(int(arr_sec) / 60))
+    except Exception:
+        return None
+    return None
 
 # 알림 즉시 시작 헬퍼 함수
 def start_monitoring(city_code, route_id, route_name, target_name, target_ord, selected_bus, station_map, stations, theme):
@@ -865,6 +1019,7 @@ def live_monitoring_panel():
             unsafe_allow_html=True
         )
     else:
+        r_no = route_name
         st.markdown(
             f'<div class="route-header"><span class="route-rest">{html.escape(route_name)}</span></div>',
             unsafe_allow_html=True
@@ -882,16 +1037,16 @@ def live_monitoring_panel():
         diff = target_ord - cur_ord
         if selected_bus != "AUTO":
             if veh_no == selected_bus:
-                found_bus = (veh_no, cur_ord, b["sttn_name"], diff)
+                found_bus = (veh_no, cur_ord, b["sttn_name"], diff, b.get("is_low", False))
                 break
         else:
             if diff >= 0:
-                candidates.append((diff, veh_no, cur_ord, b["sttn_name"]))
+                candidates.append((diff, veh_no, cur_ord, b["sttn_name"], b.get("is_low", False)))
 
     if not found_bus and candidates:
         candidates.sort()
-        diff, veh_no, cur_ord, sttn_name = candidates[0]
-        found_bus = (veh_no, cur_ord, sttn_name, diff)
+        diff, veh_no, cur_ord, sttn_name, is_low = candidates[0]
+        found_bus = (veh_no, cur_ord, sttn_name, diff, is_low)
 
     def stop_alarm():
         st.session_state.monitoring = False
@@ -904,12 +1059,14 @@ def live_monitoring_panel():
         if st.button("알림 정지", use_container_width=True):
             stop_alarm()
     else:
-        veh_no, cur_ord, cur_name, diff = found_bus
+        veh_no, cur_ord, cur_name, diff, is_low = found_bus
 
         moved = (st.session_state.prev_cur_ord is not None and st.session_state.prev_cur_ord != cur_ord)
         st.session_state.prev_cur_ord = cur_ord
 
-        render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=moved)
+        render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=is_low, moved=moved)
+
+        target_station = next((s for s in stations if s["ord"] == target_ord), None)
 
         if silent_mode:
             c_left, c_right = st.columns([6.5, 3.5], vertical_alignment="center")
@@ -941,37 +1098,48 @@ def live_monitoring_panel():
             if st.button("알림 정지", key="stop_diff0", use_container_width=True):
                 stop_alarm()
         elif diff > 1:
-            # 3 정거장 전 오른쪽에 알림 정지 버튼 배치
+            eta_min = get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff)
             c_metric, c_stop = st.columns([6.5, 3.5], vertical_alignment="center")
             with c_metric:
-                st.metric(label=f"{target_name}까지", value=f"{diff} 정거장 전")
+                if st.button(f"{target_name}까지", key="btn_change_target"):
+                    show_change_target_dialog(stations, cur_ord, target_ord)
+                eta_html = f'<div class="remain-time">{eta_min}분 후</div>' if eta_min is not None else ""
+                st.markdown(
+                    f'<div class="remain-stops">{diff} 정거장 전</div>{eta_html}',
+                    unsafe_allow_html=True
+                )
             with c_stop:
                 if st.button("알림 정지", key="stop_main", use_container_width=True):
                     stop_alarm()
-            # 가운데 정렬 정차 표시
             st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
         else:
-            st.warning(f"선택한 버스({get_last4(veh_no)})가 이미 목적지를 지나쳤습니다. ({cur_name} 정차)")
+            st.markdown(
+                f'<div class="passed-box">'
+                f'<div class="passed-title">{html.escape(r_no)}번 버스가 목적지를 이미 통과했습니다.</div>'
+                f'<div class="passed-stop">{html.escape(cur_name)} 정차</div>'
+                f'</div>',
+                unsafe_allow_html=True
+            )
             if st.button("알림 정지", key="stop_passed", use_container_width=True):
                 stop_alarm()
 
-        # 이전 버스(앞차) / 다음 버스(뒷차) 전환 버튼
+        # 노선도 방향에 맞춰 왼쪽=다음 버스(뒷차), 오른쪽=이전 버스(앞차)
         cur_bus_idx = next((i for i, b in enumerate(sorted_buses) if b["veh_no"] == veh_no), None)
         prev_bus = sorted_buses[cur_bus_idx - 1] if (cur_bus_idx is not None and cur_bus_idx > 0) else None
         next_bus = sorted_buses[cur_bus_idx + 1] if (cur_bus_idx is not None and cur_bus_idx < len(sorted_buses) - 1) else None
 
-        col_prev, col_next = st.columns(2)
-        with col_prev:
-            prev_label = f"◀ 이전 버스 ({get_last4(prev_bus['veh_no'])})" if prev_bus else "◀ 이전 버스 없음"
-            if st.button(prev_label, key="btn_prev_bus", disabled=(prev_bus is None), use_container_width=True):
-                st.session_state.selected_bus = prev_bus["veh_no"]
+        col_next, col_prev = st.columns(2)
+        with col_next:
+            next_label = f"◀ 다음 버스 ({format_bus_label(next_bus['veh_no'], next_bus.get('is_low', False))})" if next_bus else "◀ 다음 버스 없음"
+            if st.button(next_label, key="btn_next_bus", disabled=(next_bus is None), use_container_width=True):
+                st.session_state.selected_bus = next_bus["veh_no"]
                 st.session_state.prev_cur_ord = None
                 st.session_state.arrival_action = None
                 st.rerun()
-        with col_next:
-            next_label = f"다음 버스 ({get_last4(next_bus['veh_no'])}) ▶" if next_bus else "다음 버스 없음 ▶"
-            if st.button(next_label, key="btn_next_bus", disabled=(next_bus is None), use_container_width=True):
-                st.session_state.selected_bus = next_bus["veh_no"]
+        with col_prev:
+            prev_label = f"이전 버스 ({format_bus_label(prev_bus['veh_no'], prev_bus.get('is_low', False))}) ▶" if prev_bus else "이전 버스 없음 ▶"
+            if st.button(prev_label, key="btn_prev_bus", disabled=(prev_bus is None), use_container_width=True):
+                st.session_state.selected_bus = prev_bus["veh_no"]
                 st.session_state.prev_cur_ord = None
                 st.session_state.arrival_action = None
                 st.rerun()
@@ -990,7 +1158,7 @@ def live_monitoring_panel():
     """, unsafe_allow_html=True)
 
 # ==========================================
-# 5. 설정 화면 부분 갱신 블록 (1~3단계 부드럽게)
+# 5. 설정 화면 부분 갱신 블록
 # ==========================================
 @st.fragment
 def setup_panel():
@@ -1075,14 +1243,14 @@ def setup_panel():
                                         break
                                     b = approaching_buses[i + j]
                                     veh_no = b["veh_no"]
-                                    last4 = get_last4(veh_no)
+                                    bus_lbl = format_bus_label(veh_no, b.get("is_low", False))
                                     diff_b = target_ord - b["ord"]
                                     diff_lbl = "도착" if diff_b == 0 else f"{diff_b}전"
-                                    st_short = b["sttn_name"] if len(b["sttn_name"]) <= 10 else b["sttn_name"][:9] + "…"
+                                    st_short = b["sttn_name"] if len(b["sttn_name"]) <= 9 else b["sttn_name"][:8] + "…"
 
                                     with cols[j]:
                                         if st.button(
-                                            f"🚌 {last4} ({diff_lbl}) · {st_short}",
+                                            f"🚌 {bus_lbl} ({diff_lbl}) · {st_short}",
                                             key=f"btn_bus_{i+j}_{veh_no}",
                                             use_container_width=True
                                         ):
