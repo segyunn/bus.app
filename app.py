@@ -27,7 +27,7 @@ def natural_sort_key(text):
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", str(text))]
 
 # 긴 정류장 이름을 SVG에서 안 잘리게 여러 줄로 나누는 함수
-def wrap_station_name(name, line_len=7, max_lines=3):
+def wrap_station_name(name, line_len=6, max_lines=3):
     text = str(name).strip()
     if len(text) <= line_len:
         return [text]
@@ -38,7 +38,6 @@ def wrap_station_name(name, line_len=7, max_lines=3):
             lines.append(text)
             text = ""
             break
-        # 마지막 줄이면 남은 글자 처리
         if len(lines) == max_lines - 1:
             if len(text) > line_len + 1:
                 lines.append(text[:line_len] + "…")
@@ -46,7 +45,6 @@ def wrap_station_name(name, line_len=7, max_lines=3):
                 lines.append(text)
             text = ""
             break
-        # '.'이나 공백이 적당한 위치에 있으면 거기서 줄바꿈
         cut = line_len
         for sep in (".", " "):
             idx = text.rfind(sep, 2, line_len + 1)
@@ -155,6 +153,19 @@ st.markdown("""
     color: #334155;
 }
 
+/* 현재 정차 상태 박스 (가운데 정렬) */
+.stop-status-box {
+    background: var(--bus-bg);
+    border: 1px solid var(--bus-border);
+    color: #0f172a;
+    text-align: center;
+    font-size: 1.02rem;
+    font-weight: 700;
+    padding: 13px 16px;
+    border-radius: 12px;
+    margin: 8px 0 14px 0;
+}
+
 /* PC / 모바일 노선도 자동 전환 */
 .svg-desktop { display: block; }
 .svg-mobile { display: none; }
@@ -185,7 +196,7 @@ st.markdown("""
 .refresh-pill-wrap {
     display: flex;
     justify-content: center;
-    margin-top: 10px;
+    margin-top: 14px;
 }
 .refresh-pill {
     display: inline-flex;
@@ -215,7 +226,7 @@ st.markdown("""
     border-radius: 16px;
     text-align: center;
     animation: pulse-alert 1.4s infinite;
-    margin: 10px 0 16px 0;
+    margin: 10px 0 14px 0;
 }
 .alert-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
 .alert-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
@@ -226,7 +237,7 @@ st.markdown("""
     padding: 20px;
     border-radius: 16px;
     text-align: center;
-    margin: 10px 0 16px 0;
+    margin: 10px 0 14px 0;
 }
 .arrive-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
 .arrive-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
@@ -473,23 +484,26 @@ def show_arrival_dialog(target_name, veh_no):
         if st.button("🔕 알림 끄고 종점까지 보기", use_container_width=True):
             st.session_state.arrival_action = "continue_silent"
             st.session_state.selected_bus = veh_no
-            st.rerun()
+            st.rerun(scope="app")
     with col2:
         if st.button("🏠 알람 종료 (처음 화면)", type="primary", use_container_width=True):
             st.session_state.monitoring = False
             st.session_state.prev_cur_ord = None
             st.session_state.arrival_action = None
-            st.rerun()
+            st.rerun(scope="app")
 
 # ==========================================
-# 1. 반응형 S자 지그재그 노선도 SVG (긴 정류장 이름 여러 줄 줄바꿈)
+# 1. 부드러운 곡선 S자 노선도 SVG
 # ==========================================
 def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme, per_row, dx, dy, font_scale=1.0):
-    pad_x = 58
-    pad_y = 112
+    radius = dy / 2
+    ext = 16
+    pad_x = int(radius + ext + 20)
+    pad_y = 78
+
     rows = (len(stations) + per_row - 1) // per_row
-    width = pad_x * 2 + (per_row - 1) * dx + 68
-    height = pad_y + (rows - 1) * dy + 65
+    width = pad_x * 2 + (per_row - 1) * dx
+    height = pad_y + (rows - 1) * dy + 56
 
     coords = []
     for idx, s in enumerate(stations):
@@ -512,12 +526,22 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
                 path_parts.append(f"L {x} {y}")
             else:
                 prev_row = (i - 1) // per_row
-                turn_x = px + 34 if prev_row % 2 == 0 else px - 34
-                path_parts.append(f"L {turn_x} {py} L {turn_x} {y} L {x} {y}")
                 mid_y = (py + y) / 2
+                if prev_row % 2 == 0:
+                    cx_start = px + ext
+                    arc_x = cx_start + radius
+                    path_parts.append(f"L {cx_start} {py} A {radius} {radius} 0 0 1 {cx_start} {y} L {x} {y}")
+                else:
+                    cx_start = px - ext
+                    arc_x = cx_start - radius
+                    path_parts.append(f"L {cx_start} {py} A {radius} {radius} 0 0 0 {cx_start} {y} L {x} {y}")
+
                 turn_arrows.append(
-                    f'<polygon points="{turn_x-7},{mid_y-6} {turn_x+7},{mid_y-6} {turn_x},{mid_y+8}" '
-                    f'fill="{theme["main"]}" stroke="white" stroke-width="1.5" />'
+                    f'<g>'
+                    f'<circle cx="{arc_x}" cy="{mid_y}" r="11" fill="white" stroke="{theme["line"]}" stroke-width="2.5" />'
+                    f'<path d="M {arc_x-4.2} {mid_y-1.8} L {arc_x} {mid_y+2.8} L {arc_x+4.2} {mid_y-1.8}" '
+                    f'fill="none" stroke="{theme["main"]}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />'
+                    f'</g>'
                 )
 
     path_d = " ".join(path_parts)
@@ -526,43 +550,41 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
     line_h = round(14.5 * font_scale, 1)
     for x, y, s in coords:
         ord_num = s["ord"]
-        lines = wrap_station_name(s["name"], line_len=7, max_lines=3)
+        lines = wrap_station_name(s["name"], line_len=6, max_lines=3)
 
         is_picked = (picked_ord == ord_num)
         has_bus = ord_num in bus_at_ord
 
-        fs_pick = round(12.5 * font_scale, 1)
-        fs_bus = round(11.8 * font_scale, 1)
-        fs_norm = round(11.2 * font_scale, 1)
-        icon_size = round(21 * font_scale)
+        fs_pick = round(12.2 * font_scale, 1)
+        fs_bus = round(11.6 * font_scale, 1)
+        fs_norm = round(11.0 * font_scale, 1)
+        icon_size = round(20 * font_scale)
 
         if is_picked:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="4" />'
             label_style = f'font-weight="800" fill="#b45309" font-size="{fs_pick}"'
-            badge = f'<text x="{x}" y="{y+32}" text-anchor="middle" font-size="{icon_size}">🔔</text>'
+            badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="{icon_size}">🔔</text>'
         elif has_bus:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="8" fill="{theme["bg"]}" stroke="{theme["main"]}" stroke-width="3.5" />'
             label_style = f'font-weight="700" fill="{theme["main"]}" font-size="{fs_bus}"'
-            badge = f'<text x="{x}" y="{y+32}" text-anchor="middle" font-size="{icon_size}">🚌</text>'
+            badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="{icon_size}">🚌</text>'
         else:
             circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="6" fill="white" stroke="{theme["line"]}" stroke-width="3" />'
             label_style = f'font-weight="500" fill="#334155" font-size="{fs_norm}"'
             badge = ""
 
-        # 여러 줄 tspan을 위로 쌓아 올려서 아래 노선과 겹치지 않게 배치
-        base_x = x + 4
-        base_y = y - 15
+        base_y = y - 16
         start_y = base_y - (len(lines) - 1) * line_h
         tspans = []
         for li, line_txt in enumerate(lines):
             esc_txt = html.escape(line_txt)
             if li == 0:
-                tspans.append(f'<tspan x="{base_x}" y="{start_y}">{esc_txt}</tspan>')
+                tspans.append(f'<tspan x="{x}" y="{start_y}">{esc_txt}</tspan>')
             else:
-                tspans.append(f'<tspan x="{base_x}" dy="{line_h}">{esc_txt}</tspan>')
+                tspans.append(f'<tspan x="{x}" dy="{line_h}">{esc_txt}</tspan>')
 
-        hit_area = f'<circle cx="{x}" cy="{y}" r="20" fill="transparent" />'
-        text_el = f'<text class="st-label" transform="rotate(-34 {base_x} {base_y})" {label_style}>{"".join(tspans)}</text>'
+        hit_area = f'<circle cx="{x}" cy="{y}" r="22" fill="transparent" />'
+        text_el = f'<text class="st-label" text-anchor="middle" {label_style}>{"".join(tspans)}</text>'
 
         qs = urlencode({
             "city": selected_city,
@@ -575,7 +597,7 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
 
     return f"""
     <svg viewBox="0 0 {width} {height}" width="100%" style="display:block; height:auto;" xmlns="http://www.w3.org/2000/svg">
-        <path d="{path_d}" fill="none" stroke="{theme['line']}" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="{path_d}" fill="none" stroke="{theme['line']}" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" />
         {''.join(turn_arrows)}
         {''.join(nodes_svg)}
     </svg>
@@ -584,14 +606,14 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
 def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme):
     desktop_svg = build_zigzag_svg_markup(
         stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
-        per_row=7, dx=96, dy=152, font_scale=1.0
+        per_row=7, dx=102, dy=128, font_scale=1.0
     )
     mobile_svg = build_zigzag_svg_markup(
         stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
-        per_row=4, dx=104, dy=160, font_scale=1.18
+        per_row=4, dx=108, dy=136, font_scale=1.14
     )
     svg_html = f"""
-    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:450px; overflow-y:auto; overflow-x:hidden;">
+    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:460px; overflow-y:auto; overflow-x:hidden;">
         <div class="svg-desktop">{desktop_svg}</div>
         <div class="svg-mobile">{mobile_svg}</div>
     </div>
@@ -813,10 +835,10 @@ def start_monitoring(city_code, route_id, route_name, target_name, target_ord, s
     st.session_state.arrival_action = None
     st.session_state.scroll_to_top = True
     st.session_state.monitoring = True
-    st.rerun()
+    st.rerun(scope="app")
 
 # ==========================================
-# 4. 실시간 알림 부분 갱신 블록 (화면 흐려짐 없음)
+# 4. 실시간 알림 부분 갱신 블록
 # ==========================================
 @st.fragment(run_every=15)
 def live_monitoring_panel():
@@ -849,10 +871,12 @@ def live_monitoring_panel():
         )
 
     buses = get_bus_locations(city_code, route_id, station_map)
-    found_bus = None
+    # 전체 운행 버스를 앞차(ord 큰 순) -> 뒷차(ord 작은 순) 순으로 정렬
+    sorted_buses = sorted(buses, key=lambda b: (-b["ord"], b["veh_no"]))
 
+    found_bus = None
     candidates = []
-    for b in buses:
+    for b in sorted_buses:
         veh_no = b["veh_no"]
         cur_ord = b["ord"]
         diff = target_ord - cur_ord
@@ -869,8 +893,16 @@ def live_monitoring_panel():
         diff, veh_no, cur_ord, sttn_name = candidates[0]
         found_bus = (veh_no, cur_ord, sttn_name, diff)
 
+    def stop_alarm():
+        st.session_state.monitoring = False
+        st.session_state.prev_cur_ord = None
+        st.session_state.arrival_action = None
+        st.rerun(scope="app")
+
     if not found_bus:
         st.warning("현재 목적지 정류장 방면으로 다가오는 버스가 없습니다.")
+        if st.button("알림 정지", use_container_width=True):
+            stop_alarm()
     else:
         veh_no, cur_ord, cur_name, diff = found_bus
 
@@ -880,7 +912,12 @@ def live_monitoring_panel():
         render_subway_progress(stations, cur_ord, target_ord, veh_no, moved=moved)
 
         if silent_mode:
-            st.info(f"🔕 알림 꺼짐 · 종점까지 이동 중 ({cur_name} 지나는 중, 차량 번호 {veh_no})")
+            c_left, c_right = st.columns([6.5, 3.5], vertical_alignment="center")
+            with c_left:
+                st.markdown(f'<div class="stop-status-box" style="margin:0;">🔕 {html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
+            with c_right:
+                if st.button("알림 정지", key="stop_silent", use_container_width=True):
+                    stop_alarm()
         elif diff == 1:
             st.markdown(f"""
             <div class="alert-banner">
@@ -889,6 +926,9 @@ def live_monitoring_panel():
             </div>
             """, unsafe_allow_html=True)
             play_chime()
+            st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
+            if st.button("알림 정지", key="stop_diff1", use_container_width=True):
+                stop_alarm()
         elif diff == 0:
             st.markdown(f"""
             <div class="arrive-banner">
@@ -898,11 +938,43 @@ def live_monitoring_panel():
             """, unsafe_allow_html=True)
             play_chime()
             show_arrival_dialog(target_name, veh_no)
+            if st.button("알림 정지", key="stop_diff0", use_container_width=True):
+                stop_alarm()
         elif diff > 1:
-            st.metric(label=f"{target_name}까지", value=f"{diff} 정거장 전")
-            st.info(f"{cur_name} 지나는 중, 차량 번호 {veh_no}")
+            # 3 정거장 전 오른쪽에 알림 정지 버튼 배치
+            c_metric, c_stop = st.columns([6.5, 3.5], vertical_alignment="center")
+            with c_metric:
+                st.metric(label=f"{target_name}까지", value=f"{diff} 정거장 전")
+            with c_stop:
+                if st.button("알림 정지", key="stop_main", use_container_width=True):
+                    stop_alarm()
+            # 가운데 정렬 정차 표시
+            st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
         else:
-            st.warning(f"선택한 버스({veh_no})가 이미 목적지를 지나쳤습니다. (현재: {cur_name})")
+            st.warning(f"선택한 버스({get_last4(veh_no)})가 이미 목적지를 지나쳤습니다. ({cur_name} 정차)")
+            if st.button("알림 정지", key="stop_passed", use_container_width=True):
+                stop_alarm()
+
+        # 이전 버스(앞차) / 다음 버스(뒷차) 전환 버튼
+        cur_bus_idx = next((i for i, b in enumerate(sorted_buses) if b["veh_no"] == veh_no), None)
+        prev_bus = sorted_buses[cur_bus_idx - 1] if (cur_bus_idx is not None and cur_bus_idx > 0) else None
+        next_bus = sorted_buses[cur_bus_idx + 1] if (cur_bus_idx is not None and cur_bus_idx < len(sorted_buses) - 1) else None
+
+        col_prev, col_next = st.columns(2)
+        with col_prev:
+            prev_label = f"◀ 이전 버스 ({get_last4(prev_bus['veh_no'])})" if prev_bus else "◀ 이전 버스 없음"
+            if st.button(prev_label, key="btn_prev_bus", disabled=(prev_bus is None), use_container_width=True):
+                st.session_state.selected_bus = prev_bus["veh_no"]
+                st.session_state.prev_cur_ord = None
+                st.session_state.arrival_action = None
+                st.rerun()
+        with col_next:
+            next_label = f"다음 버스 ({get_last4(next_bus['veh_no'])}) ▶" if next_bus else "다음 버스 없음 ▶"
+            if st.button(next_label, key="btn_next_bus", disabled=(next_bus is None), use_container_width=True):
+                st.session_state.selected_bus = next_bus["veh_no"]
+                st.session_state.prev_cur_ord = None
+                st.session_state.arrival_action = None
+                st.rerun()
 
     now_str = datetime.now(KST).strftime('%H:%M:%S')
     st.markdown(f"""
@@ -917,39 +989,11 @@ def live_monitoring_panel():
     </div>
     """, unsafe_allow_html=True)
 
-# 상태 저장 변수 초기화
-if "monitoring" not in st.session_state:
-    st.session_state.monitoring = False
-if "prev_cur_ord" not in st.session_state:
-    st.session_state.prev_cur_ord = None
-if "scroll_to_top" not in st.session_state:
-    st.session_state.scroll_to_top = False
-if "arrival_action" not in st.session_state:
-    st.session_state.arrival_action = None
-
-st.title("버스 하차 알리미")
-
 # ==========================================
-# 화면 1: 알림 작동 중일 때
+# 5. 설정 화면 부분 갱신 블록 (1~3단계 부드럽게)
 # ==========================================
-if st.session_state.monitoring:
-    if st.session_state.scroll_to_top:
-        scroll_to_top()
-        st.session_state.scroll_to_top = False
-
-    live_monitoring_panel()
-
-    st.write("")
-    if st.button("알람 정지", use_container_width=True):
-        st.session_state.monitoring = False
-        st.session_state.prev_cur_ord = None
-        st.session_state.arrival_action = None
-        st.rerun()
-
-# ==========================================
-# 화면 2: 처음 설정 화면
-# ==========================================
-else:
+@st.fragment
+def setup_panel():
     qp_city = st.query_params.get("city", None)
     qp_bus = st.query_params.get("bus", "")
     qp_route = st.query_params.get("route", None)
@@ -1045,3 +1089,23 @@ else:
                                             start_monitoring(city_code, route_id, route_name, target_name, target_ord, veh_no, station_map, stations, theme)
                 else:
                     st.info("👆 위 노선도에서 하차할 정류장을 클릭해 주세요.")
+
+# 상태 저장 변수 초기화
+if "monitoring" not in st.session_state:
+    st.session_state.monitoring = False
+if "prev_cur_ord" not in st.session_state:
+    st.session_state.prev_cur_ord = None
+if "scroll_to_top" not in st.session_state:
+    st.session_state.scroll_to_top = False
+if "arrival_action" not in st.session_state:
+    st.session_state.arrival_action = None
+
+st.title("버스 하차 알리미")
+
+if st.session_state.monitoring:
+    if st.session_state.scroll_to_top:
+        scroll_to_top()
+        st.session_state.scroll_to_top = False
+    live_monitoring_panel()
+else:
+    setup_panel()
