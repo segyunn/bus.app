@@ -31,7 +31,6 @@ PROVINCE_ORDER = [
     "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"
 ]
 
-# 두 GPS 좌표 간 거리 계산 (미터 단위)
 def haversine_m(lat1, lon1, lat2, lon2):
     R = 6371000
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
@@ -148,30 +147,34 @@ def scroll_to_top():
     </script>
     """, height=0)
 
-# 최초 접속 시 자동으로 현재 위치(GPS) 요청 JS
+# 최초 접속 시 자동으로 현재 위치(GPS) 요청 JS (부모 창 navigator 우선 사용)
 def request_initial_location_js():
     components.html("""
     <script>
         (function() {
-            const url = new URL(window.parent.location.href);
-            if (url.searchParams.has("init_lat") || url.searchParams.has("init_loc")) return;
-            if (!navigator.geolocation) {
-                url.searchParams.set("init_loc", "none");
-                window.parent.location.replace(url.toString());
-                return;
-            }
-            navigator.geolocation.getCurrentPosition(
-                function(pos) {
-                    url.searchParams.set("init_lat", pos.coords.latitude.toFixed(5));
-                    url.searchParams.set("init_lon", pos.coords.longitude.toFixed(5));
-                    window.parent.location.replace(url.toString());
-                },
-                function(err) {
-                    url.searchParams.set("init_loc", "denied");
-                    window.parent.location.replace(url.toString());
-                },
-                { enableHighAccuracy: false, timeout: 6000, maximumAge: 300000 }
-            );
+            try {
+                const win = window.parent || window;
+                const url = new URL(win.location.href);
+                if (url.searchParams.has("init_lat") || url.searchParams.has("init_loc")) return;
+                const geo = (win.navigator && win.navigator.geolocation) ? win.navigator.geolocation : navigator.geolocation;
+                if (!geo) {
+                    url.searchParams.set("init_loc", "none");
+                    win.location.replace(url.toString());
+                    return;
+                }
+                geo.getCurrentPosition(
+                    function(pos) {
+                        url.searchParams.set("init_lat", pos.coords.latitude.toFixed(5));
+                        url.searchParams.set("init_lon", pos.coords.longitude.toFixed(5));
+                        win.location.replace(url.toString());
+                    },
+                    function(err) {
+                        url.searchParams.set("init_loc", "denied");
+                        win.location.replace(url.toString());
+                    },
+                    { enableHighAccuracy: false, timeout: 7000, maximumAge: 300000 }
+                );
+            } catch (e) {}
         })();
     </script>
     """, height=0)
@@ -180,29 +183,57 @@ def request_initial_location_js():
 def request_phone_gps():
     components.html("""
     <script>
-        if (!navigator.geolocation) {
-            alert("이 브라우저에서는 위치 정보를 지원하지 않습니다.");
-        } else {
-            navigator.geolocation.getCurrentPosition(
-                function(pos) {
-                    const url = new URL(window.parent.location.href);
-                    url.searchParams.set("lat", pos.coords.latitude.toFixed(6));
-                    url.searchParams.set("lon", pos.coords.longitude.toFixed(6));
-                    url.searchParams.set("gps_auto", "1");
-                    window.parent.location.href = url.toString();
-                },
-                function(err) {
-                    alert("위치 정보를 가져오지 못했습니다. 브라우저 위치 권한을 허용해 주세요.");
-                },
-                { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-            );
-        }
+        try {
+            const win = window.parent || window;
+            const geo = (win.navigator && win.navigator.geolocation) ? win.navigator.geolocation : navigator.geolocation;
+            if (!geo) {
+                alert("이 브라우저에서는 위치 정보를 지원하지 않습니다.");
+            } else {
+                geo.getCurrentPosition(
+                    function(pos) {
+                        const url = new URL(win.location.href);
+                        url.searchParams.set("lat", pos.coords.latitude.toFixed(6));
+                        url.searchParams.set("lon", pos.coords.longitude.toFixed(6));
+                        url.searchParams.set("gps_auto", "1");
+                        win.location.href = url.toString();
+                    },
+                    function(err) {
+                        alert("위치 정보를 가져오지 못했습니다. 브라우저 위치 권한을 허용해 주세요.");
+                    },
+                    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+                );
+            }
+        } catch (e) {}
     </script>
     """, height=0)
 
-# GPS 좌표 -> (시/도, 시/군) 역지오코딩 (OpenStreetMap Nominatim)
+# GPS 좌표 -> 한국어 주소 역지오코딩 (BigDataCloud 우선 + Nominatim 예비)
 @st.cache_data(ttl=1800)
 def reverse_geocode_region(lat, lon):
+    # 1순위: BigDataCloud (빠르고 무료, 클라우드 차단 없음)
+    try:
+        res = requests.get(
+            "https://api.bigdatacloud.net/data/reverse-geocode-client",
+            params={"latitude": lat, "longitude": lon, "localityLanguage": "ko"},
+            timeout=5
+        )
+        data = res.json()
+        parts = [
+            data.get("city", ""),
+            data.get("locality", ""),
+            data.get("principalSubdivision", "")
+        ]
+        admin_list = data.get("localityInfo", {}).get("administrative", [])
+        for a in admin_list:
+            if a.get("name"):
+                parts.append(a["name"])
+        text = " ".join([p for p in parts if p])
+        if text.strip():
+            return text
+    except Exception:
+        pass
+
+    # 2순위: OpenStreetMap Nominatim
     try:
         res = requests.get(
             "https://nominatim.openstreetmap.org/reverse",
@@ -762,9 +793,9 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
         padding-right: 0.85rem !important;
     }
     h1 {
-        font-size: 1.65rem !important;
+        font-size: 1.55rem !important;
         margin-top: 0 !important;
-        margin-bottom: 0.35rem !important;
+        margin-bottom: 0.25rem !important;
         line-height: 1.3 !important;
     }
     .route-no { font-size: 1.35rem; }
@@ -1138,7 +1169,7 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, 
     st.markdown(f'<div class="subway-box"><div class="{track_cls}">{"".join(html_parts)}</div></div>', unsafe_allow_html=True)
 
 # ==========================================
-# 3. API 호출 함수 (재시도 포함으로 일시 오류 방지)
+# 3. API 호출 함수
 # ==========================================
 def call_tago_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
@@ -1164,7 +1195,7 @@ def call_tago_api(url, params, timeout=15):
         except Exception:
             if attempt == 0:
                 time.sleep(0.35)
-    return None  # 통신 실패 시 None 반환
+    return None
 
 def call_seoul_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
@@ -1185,9 +1216,8 @@ def call_seoul_api(url, params, timeout=15):
         except Exception:
             if attempt == 0:
                 time.sleep(0.35)
-    return None  # 통신 실패 시 None 반환
+    return None
 
-# 시/도 -> 시/군 계층 구조로 도시 목록 반환
 @st.cache_data(ttl=3600)
 def get_grouped_cities():
     grouped = {p: {} for p in PROVINCE_ORDER}
@@ -1207,24 +1237,20 @@ def get_grouped_cities():
         grouped[prov][cname] = ccode
         city_to_prov[cname] = prov
 
-    # 비어있는 시/도 제거 및 가나다순 정렬
     result = {}
     for p in PROVINCE_ORDER + [k for k in grouped.keys() if k not in PROVINCE_ORDER]:
         if grouped.get(p):
             result[p] = dict(sorted(grouped[p].items()))
     return result, city_to_prov
 
-# 역지오코딩 텍스트에서 (시/도, 시/군) 자동 매칭
 def match_region_from_text(addr_text, grouped_cities):
     if not addr_text:
         return None, None
-    # 1. 세부 시/군 이름 우선 매칭 (예: 군산시 -> 군산)
     for prov, cmap in grouped_cities.items():
         for cname in cmap.keys():
             short = re.sub(r"(특별시|광역시|특별자치시|특별자치도|시|군)$", "", cname)
             if cname in addr_text or (len(short) >= 2 and short in addr_text):
                 return prov, cname
-    # 2. 시/도 이름 매칭
     for prov, cmap in grouped_cities.items():
         if prov in addr_text:
             first_city = next(iter(cmap.keys()))
@@ -1297,7 +1323,6 @@ def get_stations(city_code, route_id):
             for s in items
         ]
 
-# 버스 위치 조회 + 일시적 빈 응답 시 직전 정상 데이터 유지 (최대 2회)
 def get_bus_locations_safe(city_code, route_id, station_map):
     if city_code == "SEOUL":
         items = call_seoul_api("http://ws.bus.go.kr/api/rest/buspos/getBusPosByRtid", {"busRouteId": route_id})
@@ -1335,7 +1360,6 @@ def get_bus_locations_safe(city_code, route_id, station_map):
         miss_count[cache_key] = 0
         return buses
     else:
-        # 통신 실패(None)이거나 일시적 빈 배열일 때 직전 데이터가 있으면 최대 2회까지 유지
         prev_buses = last_cache.get(cache_key)
         cnt = miss_count.get(cache_key, 0) + 1
         miss_count[cache_key] = cnt
@@ -1398,10 +1422,19 @@ def start_monitoring(city_code, route_id, route_name, target_name, target_ord, s
     st.session_state.monitoring = True
     st.rerun(scope="app")
 
+# 맨 처음으로 완전 초기화 함수
+def reset_to_home():
+    st.query_params.clear()
+    st.session_state.monitoring = False
+    st.session_state.prev_cur_ord = None
+    st.session_state.arrival_action = None
+    st.session_state.reset_cnt = st.session_state.get("reset_cnt", 0) + 1
+    st.rerun(scope="app")
+
 # ==========================================
-# 4. 실시간 알림 부분 갱신 블록
+# 4. 실시간 알림 부분 갱신 블록 (15초마다 갱신)
 # ==========================================
-@st.fragment(run_every=10)
+@st.fragment(run_every=15)
 def live_monitoring_panel():
     city_code = st.session_state.city_code
     route_id = st.session_state.route_id
@@ -1565,13 +1598,13 @@ def live_monitoring_panel():
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                 <polyline points="21 3 21 9 15 9" />
             </svg>
-            <span>최근 갱신 {now_str} (10초 마다 갱신)</span>
+            <span>최근 갱신 {now_str} (15초 마다 갱신)</span>
         </div>
     </div>
     """, unsafe_allow_html=True)
 
 # ==========================================
-# 5. 설정 화면 부분 갱신 블록 (2단계 지역 선택 + 자동 위치 감지)
+# 5. 설정 화면 부분 갱신 블록
 # ==========================================
 @st.fragment
 def setup_panel():
@@ -1587,16 +1620,19 @@ def setup_panel():
     qp_init_loc = st.query_params.get("init_loc", None)
 
     grouped_cities, city_to_prov = get_grouped_cities()
+    prov_list = list(grouped_cities.keys())
 
-    # 최초 접속 시 자동 위치 감지 처리
+    # 최초 접속 시 자동 위치 감지 -> session_state 강제 반영
     if qp_init_lat and qp_init_lon:
         st.session_state.user_lat = qp_init_lat
         st.session_state.user_lon = qp_init_lon
         addr_txt = reverse_geocode_region(qp_init_lat, qp_init_lon)
         m_prov, m_city = match_region_from_text(addr_txt, grouped_cities)
         if m_prov and m_city:
-            st.session_state.auto_prov = m_prov
-            st.session_state.auto_city = m_city
+            st.session_state["sel_prov"] = m_prov
+            st.session_state["sel_city"] = m_city
+            st.session_state["auto_prov"] = m_prov
+            st.session_state["auto_city"] = m_city
         st.session_state.auto_loc_done = True
         st.query_params.pop("init_lat", None)
         st.query_params.pop("init_lon", None)
@@ -1610,28 +1646,39 @@ def setup_panel():
         st.session_state.user_lat = qp_lat
         st.session_state.user_lon = qp_lon
 
-    # 기본 시/도 및 시/군 결정
-    prov_list = list(grouped_cities.keys())
-    default_city = qp_city or st.session_state.get("auto_city", "서울특별시")
-    default_prov = city_to_prov.get(default_city, st.session_state.get("auto_prov", "서울"))
-    prov_idx = prov_list.index(default_prov) if default_prov in prov_list else 0
+    # URL 파라미터(노선도 클릭 복귀 시)로 들어온 지역이 있으면 동기화
+    if qp_city and qp_city in city_to_prov:
+        p_from_qp = city_to_prov[qp_city]
+        if st.session_state.get("last_qp_city") != qp_city:
+            st.session_state["sel_prov"] = p_from_qp
+            st.session_state["sel_city"] = qp_city
+            st.session_state["last_qp_city"] = qp_city
+
+    # session_state 기본값 보정
+    if st.session_state.get("sel_prov") not in prov_list:
+        st.session_state["sel_prov"] = st.session_state.get("auto_prov", "서울")
+        if st.session_state["sel_prov"] not in prov_list:
+            st.session_state["sel_prov"] = prov_list[0]
 
     col_p, col_c = st.columns(2)
     with col_p:
-        selected_prov = st.selectbox("1. 시/도 선택", prov_list, index=prov_idx)
+        selected_prov = st.selectbox("1. 시/도 선택", prov_list, key="sel_prov")
     sub_cities = list(grouped_cities[selected_prov].keys())
+
+    if st.session_state.get("sel_city") not in sub_cities:
+        st.session_state["sel_city"] = sub_cities[0]
 
     with col_c:
         if len(sub_cities) == 1:
             selected_city = sub_cities[0]
             st.selectbox("세부 지역", sub_cities, index=0, disabled=True)
         else:
-            c_idx = sub_cities.index(default_city) if default_city in sub_cities else 0
-            selected_city = st.selectbox("세부 지역 (시/군)", sub_cities, index=c_idx)
+            selected_city = st.selectbox("세부 지역 (시/군)", sub_cities, key="sel_city")
 
     city_code = grouped_cities[selected_prov][selected_city]
 
-    bus_num = st.text_input("2. 버스 번호", value=qp_bus, placeholder="예: 143, 340, 급행05")
+    rcnt = st.session_state.get("reset_cnt", 0)
+    bus_num = st.text_input("2. 버스 번호", value=qp_bus, placeholder="예: 143, 340, 급행05", key=f"bus_input_{rcnt}")
 
     if bus_num:
         routes = get_routes(city_code, bus_num)
@@ -1643,7 +1690,7 @@ def setup_panel():
             route_ids = [r["id"] for r in routes]
             route_idx = route_ids.index(qp_route) if qp_route in route_ids else 0
 
-            route_name = st.selectbox("노선 방향 선택", route_names, index=route_idx)
+            route_name = st.selectbox("노선명 선택", route_names, index=route_idx)
             route_obj = route_map[route_name]
             route_id = route_obj["id"]
 
@@ -1660,17 +1707,13 @@ def setup_panel():
                 for b in cur_buses:
                     bus_at_ord.setdefault(b["ord"], []).append(b["veh_no"])
 
-                st.subheader("3. 노선도에서 하차 정류장 선택")
-                st.caption("👇 노선도에서 내릴 정류장(동그라미 또는 이름)을 직접 클릭하세요.")
-
                 picked_ord = None
                 if qp_pick and qp_pick.isdigit() and qp_route == route_id:
                     cand_ord = int(qp_pick)
                     if cand_ord in station_map:
                         picked_ord = cand_ord
 
-                render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme)
-
+                # 하차 정류장이 선택되었으면 3번 노선도 바로 위에 '내가 탄 버스 선택' 표시
                 if picked_ord is not None:
                     target_ord = picked_ord
                     target_name = station_map[target_ord]
@@ -1694,7 +1737,7 @@ def setup_panel():
                         chosen_veh = best_bus["veh_no"] if best_bus else "AUTO"
                         start_monitoring(city_code, route_id, route_name, target_name, target_ord, chosen_veh, station_map, stations, theme)
 
-                    st.subheader(f"4. 내가 탄 버스 선택 ({len(approaching_buses)}대 운행중)")
+                    st.subheader(f"내가 탄 버스 선택 ({len(approaching_buses)}대 운행중)")
                     st.caption("👇 버스를 클릭하면 바로 하차 알림이 시작됩니다.")
 
                     if not approaching_buses:
@@ -1710,7 +1753,7 @@ def setup_panel():
                             if st.button("✨ 목적지 가장 가까운 버스", use_container_width=True):
                                 start_monitoring(city_code, route_id, route_name, target_name, target_ord, "AUTO", station_map, stations, theme)
 
-                        box_height = min(220, ((len(approaching_buses) + 1) // 2) * 52 + 24)
+                        box_height = min(210, ((len(approaching_buses) + 1) // 2) * 52 + 24)
                         with st.container(height=box_height):
                             for i in range(0, len(approaching_buses), 2):
                                 cols = st.columns(2)
@@ -1731,7 +1774,12 @@ def setup_panel():
                                             use_container_width=True
                                         ):
                                             start_monitoring(city_code, route_id, route_name, target_name, target_ord, veh_no, station_map, stations, theme)
-                else:
+
+                st.subheader("3. 노선도에서 하차 정류장 선택")
+                st.caption("👇 노선도에서 내릴 정류장(동그라미 또는 이름)을 직접 클릭하세요.")
+                render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme)
+
+                if picked_ord is None:
                     st.info("👆 위 노선도에서 하차할 정류장을 클릭해 주세요.")
 
 # 상태 저장 변수 초기화
@@ -1744,7 +1792,13 @@ if "scroll_to_top" not in st.session_state:
 if "arrival_action" not in st.session_state:
     st.session_state.arrival_action = None
 
-st.title("버스 하차 알리미")
+# 상단 제목 + 초기화 버튼
+c_title, c_reset = st.columns([7.4, 2.6], vertical_alignment="center")
+with c_title:
+    st.title("버스 하차 알리미")
+with c_reset:
+    if st.button("🔄 초기화", use_container_width=True):
+        reset_to_home()
 
 if st.session_state.monitoring:
     if st.session_state.scroll_to_top:
