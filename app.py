@@ -26,6 +26,37 @@ def get_last4(veh_no):
 def natural_sort_key(text):
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", str(text))]
 
+# 긴 정류장 이름을 SVG에서 안 잘리게 여러 줄로 나누는 함수
+def wrap_station_name(name, line_len=7, max_lines=3):
+    text = str(name).strip()
+    if len(text) <= line_len:
+        return [text]
+
+    lines = []
+    while text and len(lines) < max_lines:
+        if len(text) <= line_len:
+            lines.append(text)
+            text = ""
+            break
+        # 마지막 줄이면 남은 글자 처리
+        if len(lines) == max_lines - 1:
+            if len(text) > line_len + 1:
+                lines.append(text[:line_len] + "…")
+            else:
+                lines.append(text)
+            text = ""
+            break
+        # '.'이나 공백이 적당한 위치에 있으면 거기서 줄바꿈
+        cut = line_len
+        for sep in (".", " "):
+            idx = text.rfind(sep, 2, line_len + 1)
+            if idx != -1:
+                cut = idx + 1
+                break
+        lines.append(text[:cut].strip())
+        text = text[cut:].strip()
+    return lines
+
 # 지역 + 노선 유형별 실제 버스 테마 색상 반환
 def get_bus_theme(selected_city, route_no, route_type):
     no = str(route_no)
@@ -101,9 +132,9 @@ st.markdown("""
     visibility: hidden;
 }
 
-/* 전체 상단 여백 축소 */
+/* 상단 바에 제목이 가리지 않도록 여백 확보 */
 .block-container {
-    padding-top: 2rem !important;
+    padding-top: 3.4rem !important;
     padding-bottom: 3rem !important;
 }
 
@@ -151,7 +182,6 @@ st.markdown("""
     100% { transform: rotate(360deg); }
 }
 
-/* 하단 깔끔한 리프레시 상태 바 (Streamlit 기본 아이콘과 겹치지 않음) */
 .refresh-pill-wrap {
     display: flex;
     justify-content: center;
@@ -354,22 +384,22 @@ st.markdown("""
    ========================================== */
 @media (max-width: 640px) {
     .block-container {
-        padding-top: 1rem !important;
+        padding-top: 3.6rem !important;
         padding-left: 0.85rem !important;
         padding-right: 0.85rem !important;
     }
     h1 {
         font-size: 1.65rem !important;
-        margin-bottom: 0.25rem !important;
+        margin-top: 0 !important;
+        margin-bottom: 0.35rem !important;
+        line-height: 1.3 !important;
     }
     .route-no { font-size: 1.35rem; }
     .route-rest { font-size: 0.88rem; }
 
-    /* 모바일에서는 4열 큰 노선도 표시 */
     .svg-desktop { display: none; }
     .svg-mobile { display: block; }
 
-    /* 실시간 6정거장 노선도 모바일 비율 조정 */
     .subway-box {
         padding: 14px 2px;
         margin: 8px 0 14px 0;
@@ -392,7 +422,6 @@ st.markdown("""
     .dot-alert, .dot-arrive { width: 18px; height: 18px; border-width: 4px; }
     .dot-end { width: 14px; height: 14px; border-width: 3.5px; }
 
-    /* 화살표가 다음 점과 겹치지 않도록 콤팩트하게 */
     .st-dir-flow {
         right: -11px;
         height: 14px;
@@ -453,13 +482,13 @@ def show_arrival_dialog(target_name, veh_no):
             st.rerun()
 
 # ==========================================
-# 1. 반응형 S자 지그재그 노선도 SVG (PC 7열 / 모바일 4열 크게)
+# 1. 반응형 S자 지그재그 노선도 SVG (긴 정류장 이름 여러 줄 줄바꿈)
 # ==========================================
 def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme, per_row, dx, dy, font_scale=1.0):
     pad_x = 58
-    pad_y = 92
+    pad_y = 112
     rows = (len(stations) + per_row - 1) // per_row
-    width = pad_x * 2 + (per_row - 1) * dx + 45
+    width = pad_x * 2 + (per_row - 1) * dx + 68
     height = pad_y + (rows - 1) * dy + 65
 
     coords = []
@@ -494,19 +523,17 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
     path_d = " ".join(path_parts)
 
     nodes_svg = []
+    line_h = round(14.5 * font_scale, 1)
     for x, y, s in coords:
         ord_num = s["ord"]
-        name = s["name"]
-        max_len = 8 if per_row == 4 else 9
-        short_name = name if len(name) <= max_len else name[:max_len - 1] + "…"
-        short_name = html.escape(short_name)
+        lines = wrap_station_name(s["name"], line_len=7, max_lines=3)
 
         is_picked = (picked_ord == ord_num)
         has_bus = ord_num in bus_at_ord
 
-        fs_pick = round(13 * font_scale, 1)
-        fs_bus = round(12 * font_scale, 1)
-        fs_norm = round(11.5 * font_scale, 1)
+        fs_pick = round(12.5 * font_scale, 1)
+        fs_bus = round(11.8 * font_scale, 1)
+        fs_norm = round(11.2 * font_scale, 1)
         icon_size = round(21 * font_scale)
 
         if is_picked:
@@ -522,8 +549,20 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
             label_style = f'font-weight="500" fill="#334155" font-size="{fs_norm}"'
             badge = ""
 
+        # 여러 줄 tspan을 위로 쌓아 올려서 아래 노선과 겹치지 않게 배치
+        base_x = x + 4
+        base_y = y - 15
+        start_y = base_y - (len(lines) - 1) * line_h
+        tspans = []
+        for li, line_txt in enumerate(lines):
+            esc_txt = html.escape(line_txt)
+            if li == 0:
+                tspans.append(f'<tspan x="{base_x}" y="{start_y}">{esc_txt}</tspan>')
+            else:
+                tspans.append(f'<tspan x="{base_x}" dy="{line_h}">{esc_txt}</tspan>')
+
         hit_area = f'<circle cx="{x}" cy="{y}" r="20" fill="transparent" />'
-        text_el = f'<text class="st-label" x="{x+4}" y="{y-15}" transform="rotate(-38 {x+4} {y-15})" {label_style}>{short_name}</text>'
+        text_el = f'<text class="st-label" transform="rotate(-34 {base_x} {base_y})" {label_style}>{"".join(tspans)}</text>'
 
         qs = urlencode({
             "city": selected_city,
@@ -545,14 +584,14 @@ def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus
 def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme):
     desktop_svg = build_zigzag_svg_markup(
         stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
-        per_row=7, dx=92, dy=132, font_scale=1.0
+        per_row=7, dx=96, dy=152, font_scale=1.0
     )
     mobile_svg = build_zigzag_svg_markup(
         stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
-        per_row=4, dx=96, dy=136, font_scale=1.22
+        per_row=4, dx=104, dy=160, font_scale=1.18
     )
     svg_html = f"""
-    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:430px; overflow-y:auto; overflow-x:hidden;">
+    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:450px; overflow-y:auto; overflow-x:hidden;">
         <div class="svg-desktop">{desktop_svg}</div>
         <div class="svg-mobile">{mobile_svg}</div>
     </div>
@@ -865,7 +904,6 @@ def live_monitoring_panel():
         else:
             st.warning(f"선택한 버스({veh_no})가 이미 목적지를 지나쳤습니다. (현재: {cur_name})")
 
-    # 한국 시간(KST) 기준 최근 갱신 표시 (버튼과 겹치지 않게 하단 중앙 배치)
     now_str = datetime.now(KST).strftime('%H:%M:%S')
     st.markdown(f"""
     <div class="refresh-pill-wrap">
