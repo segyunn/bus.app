@@ -1,17 +1,21 @@
 import streamlit as st
 import streamlit.components.v1 as components
 import requests
-import time
 import html
 import re
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode
 
-# 일반 인증키(Decoding)
-API_KEY = st.secrets["API_KEY"]
+# Streamlit Cloud Secrets 우선 사용 (로컬 테스트 시 기본값 사용)
+API_KEY = st.secrets.get(
+    "API_KEY",
+    "9265fd4ceb6e6cd8a8ba0ca1cbec46ed9879abb3522a8716a272a295cc040a48"
+)
+KST = timezone(timedelta(hours=9))
 
 st.set_page_config(page_title="버스 하차 알리미", page_icon="🚌", layout="centered")
 
-# 차량번호 뒤 4자리 추출 함수 (예: 전북71자1023 -> 1023)
+# 차량번호 뒤 4자리 추출 함수
 def get_last4(veh_no):
     digits = re.findall(r"\d+", str(veh_no))
     if digits:
@@ -28,37 +32,31 @@ def get_bus_theme(selected_city, route_no, route_type):
     rt = str(route_type)
     city = str(selected_city)
 
-    # 1. 급행 / 광역 / 직행좌석 -> 빨간색
     if any(k in no for k in ["급행", "M", "G"]) or any(k in rt for k in ["급행", "광역", "직행", "좌석"]) or (city == "서울특별시" and rt == "6"):
         return {"main": "#dc2626", "line": "#f87171", "bg": "#fee2e2", "border": "#fca5a5"}
 
-    # 2. 서울특별시 노선 유형별 (1:공항, 2:마을, 3:간선, 4:지선, 5:순환)
     if city == "서울특별시":
-        if rt == "3":  # 간선 (파랑)
+        if rt == "3":
             return {"main": "#2563eb", "line": "#74b3e7", "bg": "#dbeafe", "border": "#93c5fd"}
-        elif rt in ("4", "2"):  # 지선 / 마을 (초록)
+        elif rt in ("4", "2"):
             return {"main": "#16a34a", "line": "#6ee7b7", "bg": "#dcfce7", "border": "#86efac"}
-        elif rt == "5":  # 순환 (노랑)
+        elif rt == "5":
             return {"main": "#ca8a04", "line": "#facc15", "bg": "#fef9c3", "border": "#fde047"}
-        elif rt == "1":  # 공항 (하늘)
+        elif rt == "1":
             return {"main": "#0284c7", "line": "#38bdf8", "bg": "#e0f2fe", "border": "#7dd3fc"}
 
-    # 3. 전국 지선 / 마을 / 순환
     if "지선" in rt or "마을" in rt:
         return {"main": "#16a34a", "line": "#6ee7b7", "bg": "#dcfce7", "border": "#86efac"}
     if "순환" in rt:
         return {"main": "#ca8a04", "line": "#facc15", "bg": "#fef9c3", "border": "#fde047"}
 
-    # 4. 지역별 일반버스 색상 (군산: 주홍색, 전주: 연두색)
     if "군산" in city:
         return {"main": "#ea580c", "line": "#fb923c", "bg": "#ffedd5", "border": "#fdba74"}
     if "전주" in city:
         return {"main": "#65a30d", "line": "#a3e635", "bg": "#ecfccb", "border": "#bef264"}
 
-    # 5. 기본 (파란색)
     return {"main": "#2563eb", "line": "#74b3e7", "bg": "#dbeafe", "border": "#93c5fd"}
 
-# 테마 색상을 CSS 변수로 주입
 def apply_theme_css(theme):
     st.markdown(f"""
     <style>
@@ -71,7 +69,6 @@ def apply_theme_css(theme):
     </style>
     """, unsafe_allow_html=True)
 
-# 화면 맨 위로 자동 스크롤 함수
 def scroll_to_top():
     components.html("""
     <script>
@@ -85,7 +82,7 @@ def scroll_to_top():
     </script>
     """, height=0)
 
-# 기본 커스텀 CSS
+# 기본 + 모바일 최적화 CSS
 st.markdown("""
 <style>
 :root {
@@ -95,7 +92,7 @@ st.markdown("""
     --bus-border: #93c5fd;
 }
 
-/* 새로고침 시 화면 흐려짐 완전 제거 */
+/* 새로고침 시 화면 흐려짐 제거 */
 [data-stale="true"] {
     opacity: 1 !important;
     transition: none !important;
@@ -104,9 +101,15 @@ st.markdown("""
     visibility: hidden;
 }
 
-/* 상단 노선 헤더 (노선 번호만 크게 + 테마 색상 적용) */
+/* 전체 상단 여백 축소 */
+.block-container {
+    padding-top: 2rem !important;
+    padding-bottom: 3rem !important;
+}
+
+/* 상단 노선 헤더 */
 .route-header {
-    margin: 2px 0 10px 0;
+    margin: 0 0 10px 0;
     line-height: 1.35;
 }
 .route-no {
@@ -120,6 +123,10 @@ st.markdown("""
     font-weight: 600;
     color: #334155;
 }
+
+/* PC / 모바일 노선도 자동 전환 */
+.svg-desktop { display: block; }
+.svg-mobile { display: none; }
 
 @keyframes pulse-alert {
     0% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.7); transform: scale(1); }
@@ -144,26 +151,26 @@ st.markdown("""
     100% { transform: rotate(360deg); }
 }
 
-.corner-refresh {
-    position: fixed;
-    bottom: 18px;
-    right: 18px;
-    z-index: 9999;
+/* 하단 깔끔한 리프레시 상태 바 (Streamlit 기본 아이콘과 겹치지 않음) */
+.refresh-pill-wrap {
     display: flex;
+    justify-content: center;
+    margin-top: 10px;
+}
+.refresh-pill {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    background: rgba(255, 255, 255, 0.92);
-    border: 1px solid #cbd5e1;
-    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
     border-radius: 999px;
-    padding: 6px 12px;
-    font-size: 0.76rem;
-    color: #475569;
-    backdrop-filter: blur(6px);
+    padding: 5px 12px;
+    font-size: 0.75rem;
+    color: #64748b;
 }
-.corner-refresh svg {
-    width: 14px;
-    height: 14px;
+.refresh-pill svg {
+    width: 13px;
+    height: 13px;
     color: var(--bus-main);
     animation: spin-slow 4s linear infinite;
 }
@@ -174,25 +181,25 @@ st.markdown("""
 .alert-banner {
     background: linear-gradient(135deg, #ff3b30, #d90429);
     color: white;
-    padding: 22px;
+    padding: 20px;
     border-radius: 16px;
     text-align: center;
     animation: pulse-alert 1.4s infinite;
-    margin: 10px 0 18px 0;
+    margin: 10px 0 16px 0;
 }
-.alert-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.6rem; }
-.alert-banner p { margin: 0; font-size: 1.05rem; opacity: 0.95; }
+.alert-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
+.alert-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
 
 .arrive-banner {
     background: linear-gradient(135deg, #00b4d8, #0077b6);
     color: white;
-    padding: 22px;
+    padding: 20px;
     border-radius: 16px;
     text-align: center;
-    margin: 10px 0 18px 0;
+    margin: 10px 0 16px 0;
 }
-.arrive-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.6rem; }
-.arrive-banner p { margin: 0; font-size: 1.05rem; opacity: 0.95; }
+.arrive-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
+.arrive-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
 
 /* 노선도 정류장 호버 효과 */
 .st-link { cursor: pointer; text-decoration: none; }
@@ -204,8 +211,8 @@ st.markdown("""
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-radius: 16px;
-    padding: 20px 0;
-    margin: 14px 0 18px 0;
+    padding: 18px 0;
+    margin: 10px 0 16px 0;
     overflow: hidden;
 }
 .subway-track {
@@ -224,8 +231,8 @@ st.markdown("""
     box-sizing: border-box;
 }
 .st-ellipsis-node {
-    flex: 0.5 1 0;
-    min-width: 36px;
+    flex: 0.45 1 0;
+    min-width: 28px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -278,10 +285,9 @@ st.markdown("""
     z-index: 1;
 }
 
-/* 흐르는 진행 화살표 (> >> >>>) */
 .st-dir-flow {
     position: absolute;
-    right: -18px;
+    right: -16px;
     top: 50%;
     transform: translateY(-50%);
     z-index: 4;
@@ -342,6 +348,66 @@ st.markdown("""
 }
 .name-bold { font-weight: 800; color: #0f172a; font-size: 0.76rem; }
 .name-alert { font-weight: 800; color: #dc2626; font-size: 0.78rem; }
+
+/* ==========================================
+   모바일 전용 최적화 (화면 폭 640px 이하)
+   ========================================== */
+@media (max-width: 640px) {
+    .block-container {
+        padding-top: 1rem !important;
+        padding-left: 0.85rem !important;
+        padding-right: 0.85rem !important;
+    }
+    h1 {
+        font-size: 1.65rem !important;
+        margin-bottom: 0.25rem !important;
+    }
+    .route-no { font-size: 1.35rem; }
+    .route-rest { font-size: 0.88rem; }
+
+    /* 모바일에서는 4열 큰 노선도 표시 */
+    .svg-desktop { display: none; }
+    .svg-mobile { display: block; }
+
+    /* 실시간 6정거장 노선도 모바일 비율 조정 */
+    .subway-box {
+        padding: 14px 2px;
+        margin: 8px 0 14px 0;
+    }
+    .st-badge {
+        height: 18px;
+        line-height: 18px;
+        font-size: 0.6rem;
+        padding: 0 5px;
+        margin-bottom: 6px;
+    }
+    .st-dot-wrap {
+        height: 20px;
+        margin-bottom: 6px;
+    }
+    .st-line-left, .st-line-right { height: 5px; }
+    .st-line-dashed { border-top-width: 4px; }
+    .st-dot { width: 12px; height: 12px; border-width: 3px; }
+    .dot-cur, .dot-target { width: 16px; height: 16px; border-width: 4px; }
+    .dot-alert, .dot-arrive { width: 18px; height: 18px; border-width: 4px; }
+    .dot-end { width: 14px; height: 14px; border-width: 3.5px; }
+
+    /* 화살표가 다음 점과 겹치지 않도록 콤팩트하게 */
+    .st-dir-flow {
+        right: -11px;
+        height: 14px;
+        line-height: 12px;
+        padding: 0 3px 1px 3px;
+        border-width: 1px;
+    }
+    .st-dir-flow span { font-size: 10px; }
+
+    .st-ellipsis-node { min-width: 24px; flex: 0.4 1 0; }
+    .st-skip-count { font-size: 0.62rem; }
+    .st-name { font-size: 0.64rem; line-height: 1.2; padding: 0 2px; }
+    .name-bold { font-size: 0.67rem; }
+    .name-alert { font-size: 0.69rem; }
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -387,15 +453,11 @@ def show_arrival_dialog(target_name, veh_no):
             st.rerun()
 
 # ==========================================
-# 1. 클릭 가능한 S자 지그재그 노선도 SVG (가로 스크롤 없음 + 테마 색상 적용)
+# 1. 반응형 S자 지그재그 노선도 SVG (PC 7열 / 모바일 4열 크게)
 # ==========================================
-def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme):
-    per_row = 7
-    dx = 92
-    dy = 132
-    pad_x = 65
-    pad_y = 95
-
+def build_zigzag_svg_markup(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme, per_row, dx, dy, font_scale=1.0):
+    pad_x = 58
+    pad_y = 92
     rows = (len(stations) + per_row - 1) // per_row
     width = pad_x * 2 + (per_row - 1) * dx + 45
     height = pad_y + (rows - 1) * dy + 65
@@ -421,7 +483,7 @@ def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city,
                 path_parts.append(f"L {x} {y}")
             else:
                 prev_row = (i - 1) // per_row
-                turn_x = px + 36 if prev_row % 2 == 0 else px - 36
+                turn_x = px + 34 if prev_row % 2 == 0 else px - 34
                 path_parts.append(f"L {turn_x} {py} L {turn_x} {y} L {x} {y}")
                 mid_y = (py + y) / 2
                 turn_arrows.append(
@@ -435,27 +497,33 @@ def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city,
     for x, y, s in coords:
         ord_num = s["ord"]
         name = s["name"]
-        short_name = name if len(name) <= 9 else name[:8] + "…"
+        max_len = 8 if per_row == 4 else 9
+        short_name = name if len(name) <= max_len else name[:max_len - 1] + "…"
         short_name = html.escape(short_name)
 
         is_picked = (picked_ord == ord_num)
         has_bus = ord_num in bus_at_ord
 
+        fs_pick = round(13 * font_scale, 1)
+        fs_bus = round(12 * font_scale, 1)
+        fs_norm = round(11.5 * font_scale, 1)
+        icon_size = round(21 * font_scale)
+
         if is_picked:
-            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="8.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="4" />'
-            label_style = 'font-weight="800" fill="#b45309" font-size="13"'
-            badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="20">🔔</text>'
+            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="4" />'
+            label_style = f'font-weight="800" fill="#b45309" font-size="{fs_pick}"'
+            badge = f'<text x="{x}" y="{y+32}" text-anchor="middle" font-size="{icon_size}">🔔</text>'
         elif has_bus:
-            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="7.5" fill="{theme["bg"]}" stroke="{theme["main"]}" stroke-width="3.5" />'
-            label_style = f'font-weight="700" fill="{theme["main"]}" font-size="12"'
-            badge = f'<text x="{x}" y="{y+30}" text-anchor="middle" font-size="21">🚌</text>'
+            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="8" fill="{theme["bg"]}" stroke="{theme["main"]}" stroke-width="3.5" />'
+            label_style = f'font-weight="700" fill="{theme["main"]}" font-size="{fs_bus}"'
+            badge = f'<text x="{x}" y="{y+32}" text-anchor="middle" font-size="{icon_size}">🚌</text>'
         else:
-            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="5.5" fill="white" stroke="{theme["line"]}" stroke-width="3" />'
-            label_style = 'font-weight="500" fill="#334155" font-size="11.5"'
+            circle = f'<circle class="main-dot" cx="{x}" cy="{y}" r="6" fill="white" stroke="{theme["line"]}" stroke-width="3" />'
+            label_style = f'font-weight="500" fill="#334155" font-size="{fs_norm}"'
             badge = ""
 
-        hit_area = f'<circle cx="{x}" cy="{y}" r="16" fill="transparent" />'
-        text_el = f'<text class="st-label" x="{x+4}" y="{y-14}" transform="rotate(-38 {x+4} {y-14})" {label_style}>{short_name}</text>'
+        hit_area = f'<circle cx="{x}" cy="{y}" r="20" fill="transparent" />'
+        text_el = f'<text class="st-label" x="{x+4}" y="{y-15}" transform="rotate(-38 {x+4} {y-15})" {label_style}>{short_name}</text>'
 
         qs = urlencode({
             "city": selected_city,
@@ -466,14 +534,27 @@ def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city,
         node_group = f'<a class="st-link" href="?{qs}" target="_self"><g>{hit_area}{circle}{text_el}{badge}</g></a>'
         nodes_svg.append(node_group)
 
-    # viewBox + width="100%" 로 가로 스크롤 완전 제거
+    return f"""
+    <svg viewBox="0 0 {width} {height}" width="100%" style="display:block; height:auto;" xmlns="http://www.w3.org/2000/svg">
+        <path d="{path_d}" fill="none" stroke="{theme['line']}" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+        {''.join(turn_arrows)}
+        {''.join(nodes_svg)}
+    </svg>
+    """
+
+def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme):
+    desktop_svg = build_zigzag_svg_markup(
+        stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
+        per_row=7, dx=92, dy=132, font_scale=1.0
+    )
+    mobile_svg = build_zigzag_svg_markup(
+        stations, bus_at_ord, picked_ord, selected_city, bus_num, route_id, theme,
+        per_row=4, dx=96, dy=136, font_scale=1.22
+    )
     svg_html = f"""
-    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:400px; overflow-y:auto; overflow-x:hidden;">
-        <svg viewBox="0 0 {width} {height}" width="100%" style="display:block; height:auto;" xmlns="http://www.w3.org/2000/svg">
-            <path d="{path_d}" fill="none" stroke="{theme['line']}" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
-            {''.join(turn_arrows)}
-            {''.join(nodes_svg)}
-        </svg>
+    <div style="background:white; border:1px solid #e2e8f0; border-radius:14px; padding:10px; max-height:430px; overflow-y:auto; overflow-x:hidden;">
+        <div class="svg-desktop">{desktop_svg}</div>
+        <div class="svg-mobile">{mobile_svg}</div>
     </div>
     """
     st.markdown(svg_html, unsafe_allow_html=True)
@@ -648,7 +729,6 @@ def get_routes(city_code, bus_num):
             for r in items
         ]
 
-    # 1순위: 정확히 일치 -> 2순위: 검색어로 시작(번호순) -> 3순위: 중간/끝에 포함(번호순)
     def route_sort_key(r):
         no = r["raw_no"]
         if no == q:
@@ -714,7 +794,6 @@ def live_monitoring_panel():
 
     apply_theme_css(theme)
 
-    # 노선 번호만 크게 + 테마 색상 적용
     if "번 " in route_name:
         r_no, r_rest = route_name.split("번 ", 1)
         st.markdown(
@@ -786,15 +865,17 @@ def live_monitoring_panel():
         else:
             st.warning(f"선택한 버스({veh_no})가 이미 목적지를 지나쳤습니다. (현재: {cur_name})")
 
-    # 화면 오른쪽 아래 구석 리프레시 아이콘 배지
-    now_str = time.strftime('%H:%M:%S')
+    # 한국 시간(KST) 기준 최근 갱신 표시 (버튼과 겹치지 않게 하단 중앙 배치)
+    now_str = datetime.now(KST).strftime('%H:%M:%S')
     st.markdown(f"""
-    <div class="corner-refresh">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-            <polyline points="21 3 21 9 15 9" />
-        </svg>
-        <span>최근 갱신 {now_str} (15초 마다 갱신)</span>
+    <div class="refresh-pill-wrap">
+        <div class="refresh-pill">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span>최근 갱신 {now_str} (15초 마다 갱신)</span>
+        </div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -811,7 +892,7 @@ if "arrival_action" not in st.session_state:
 st.title("버스 하차 알리미")
 
 # ==========================================
-# 화면 1: 알림 작동 중일 때 (지하철 스타일 대시보드)
+# 화면 1: 알림 작동 중일 때
 # ==========================================
 if st.session_state.monitoring:
     if st.session_state.scroll_to_top:
@@ -820,7 +901,7 @@ if st.session_state.monitoring:
 
     live_monitoring_panel()
 
-    st.write("---")
+    st.write("")
     if st.button("알람 정지", use_container_width=True):
         st.session_state.monitoring = False
         st.session_state.prev_cur_ord = None
@@ -828,7 +909,7 @@ if st.session_state.monitoring:
         st.rerun()
 
 # ==========================================
-# 화면 2: 처음 설정 화면 (클릭 시 바로 알림 시작)
+# 화면 2: 처음 설정 화면
 # ==========================================
 else:
     qp_city = st.query_params.get("city", None)
@@ -861,7 +942,6 @@ else:
             route_obj = route_map[route_name]
             route_id = route_obj["id"]
 
-            # 현재 선택된 버스에 맞는 실제 테마 색상 적용
             theme = get_bus_theme(selected_city, route_obj["raw_no"], route_obj["route_type"])
             apply_theme_css(theme)
 
