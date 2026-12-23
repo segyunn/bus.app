@@ -209,7 +209,8 @@ def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, use
             const busLon = {b_lon};
 
             const map = L.map('map', {{ zoomControl: true }}).setView([busLat, busLon], 14);
-            L.tileLayer('https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png', {{
+            L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+                maxZoom: 19,
                 attribution: '&copy; OpenStreetMap'
             }}).addTo(map);
 
