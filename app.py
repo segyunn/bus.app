@@ -1434,7 +1434,7 @@ def reset_to_home():
 # ==========================================
 # 4. 실시간 알림 부분 갱신 블록 (15초마다 갱신)
 # ==========================================
-@st.fragment(run_every=15)
+@st.fragment(run_every=10)
 def live_monitoring_panel():
     city_code = st.session_state.city_code
     route_id = st.session_state.route_id
@@ -1598,7 +1598,7 @@ def live_monitoring_panel():
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                 <polyline points="21 3 21 9 15 9" />
             </svg>
-            <span>최근 갱신 {now_str} (15초 마다 갱신)</span>
+            <span>최근 갱신 {now_str} (10초 마다 갱신)</span>
         </div>
     </div>
     """, unsafe_allow_html=True)
