@@ -5,6 +5,7 @@ import html
 import re
 import math
 import json
+import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode
 
@@ -17,7 +18,20 @@ KST = timezone(timedelta(hours=9))
 
 st.set_page_config(page_title="버스 하차 알리미", page_icon="🚌", layout="centered")
 
-# 두 GPS 좌표 간 거리 계산 (미터 단위, Haversine)
+# TAGO citycode 앞 2자리 기준 시/도 매핑
+PROVINCE_PREFIX_MAP = {
+    "11": "서울", "21": "부산", "22": "대구", "23": "인천",
+    "24": "광주", "25": "대전", "26": "울산", "12": "세종",
+    "31": "경기", "32": "강원", "33": "충북", "34": "충남",
+    "35": "전북", "36": "전남", "37": "경북", "38": "경남",
+    "39": "제주",
+}
+PROVINCE_ORDER = [
+    "서울", "경기", "인천", "부산", "대구", "대전", "광주", "울산", "세종",
+    "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"
+]
+
+# 두 GPS 좌표 간 거리 계산 (미터 단위)
 def haversine_m(lat1, lon1, lat2, lon2):
     R = 6371000
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
@@ -33,23 +47,19 @@ def safe_float(val):
     except Exception:
         return None
 
-# 차량번호 뒤 4자리 추출 함수
 def get_last4(veh_no):
     digits = re.findall(r"\d+", str(veh_no))
     if digits:
         return digits[-1][-4:]
     return str(veh_no)[-4:]
 
-# 저상버스 여부에 따라 차량 라벨 생성
 def format_bus_label(veh_no, is_low=False):
     last4 = get_last4(veh_no)
     return f"{last4} 저상" if is_low else last4
 
-# 노선 번호 자연 정렬용 키
 def natural_sort_key(text):
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", str(text))]
 
-# 긴 정류장 이름을 SVG에서 안 잘리게 여러 줄로 나누는 함수
 def wrap_station_name(name, line_len=6, max_lines=3):
     text = str(name).strip()
     if len(text) <= line_len:
@@ -78,7 +88,6 @@ def wrap_station_name(name, line_len=6, max_lines=3):
         text = text[cut:].strip()
     return lines
 
-# 지역 + 노선 유형별 실제 버스 테마 색상 및 배지 라벨 반환
 def get_bus_theme(selected_city, route_no, route_type):
     no = str(route_no)
     rt = str(route_type)
@@ -139,7 +148,35 @@ def scroll_to_top():
     </script>
     """, height=0)
 
-# 휴대폰 GPS 위치 요청 JS (현재 URL 파라미터에 lat, lon 추가 후 자동 선택)
+# 최초 접속 시 자동으로 현재 위치(GPS) 요청 JS
+def request_initial_location_js():
+    components.html("""
+    <script>
+        (function() {
+            const url = new URL(window.parent.location.href);
+            if (url.searchParams.has("init_lat") || url.searchParams.has("init_loc")) return;
+            if (!navigator.geolocation) {
+                url.searchParams.set("init_loc", "none");
+                window.parent.location.replace(url.toString());
+                return;
+            }
+            navigator.geolocation.getCurrentPosition(
+                function(pos) {
+                    url.searchParams.set("init_lat", pos.coords.latitude.toFixed(5));
+                    url.searchParams.set("init_lon", pos.coords.longitude.toFixed(5));
+                    window.parent.location.replace(url.toString());
+                },
+                function(err) {
+                    url.searchParams.set("init_loc", "denied");
+                    window.parent.location.replace(url.toString());
+                },
+                { enableHighAccuracy: false, timeout: 6000, maximumAge: 300000 }
+            );
+        })();
+    </script>
+    """, height=0)
+
+# 4단계 버튼 클릭 시 GPS 위치 요청 JS
 def request_phone_gps():
     components.html("""
     <script>
@@ -163,7 +200,31 @@ def request_phone_gps():
     </script>
     """, height=0)
 
-# 실시간 인터랙티브 지도 렌더링 (Leaflet.js, 추가 패키지 불필요)
+# GPS 좌표 -> (시/도, 시/군) 역지오코딩 (OpenStreetMap Nominatim)
+@st.cache_data(ttl=1800)
+def reverse_geocode_region(lat, lon):
+    try:
+        res = requests.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"format": "json", "lat": lat, "lon": lon, "accept-language": "ko"},
+            headers={"User-Agent": "BusArrivalAlarmApp/1.0"},
+            timeout=5
+        )
+        data = res.json()
+        addr = data.get("address", {})
+        candidates = [
+            addr.get("city", ""),
+            addr.get("county", ""),
+            addr.get("town", ""),
+            addr.get("province", ""),
+            addr.get("state", ""),
+            data.get("display_name", "")
+        ]
+        return " ".join([c for c in candidates if c])
+    except Exception:
+        return ""
+
+# 실시간 인터랙티브 지도 렌더링 (OpenStreetMap 무료 타일)
 def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, user_lat=None, user_lon=None, height=280):
     pts = []
     target_pt = None
@@ -299,7 +360,6 @@ st.markdown("""
     color: var(--bus-main) !important;
 }
 
-/* 도착 알람 설정 팝업 (모바일에서도 무조건 가로 1줄 유지!) */
 .dlg-sub {
     text-align: center;
     color: #64748b;
@@ -329,7 +389,6 @@ st.markdown("""
     color: #0f172a;
 }
 
-/* 팝업 내부 컬럼 강제 가로 배치 (모바일 줄바꿈 방지) */
 [data-testid="stDialog"] [data-testid="stHorizontalBlock"] {
     flex-direction: row !important;
     flex-wrap: nowrap !important;
@@ -756,7 +815,6 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
 </style>
 """, unsafe_allow_html=True)
 
-# 2톤 알림음 재생 함수
 def play_chime():
     chime_js = """
     <script>
@@ -778,7 +836,6 @@ def play_chime():
     """
     components.html(chime_js, height=0)
 
-# 도착 시 팝업창 (모달)
 @st.dialog("정류장 도착")
 def show_arrival_dialog(target_name, veh_no):
     st.markdown(f"**{target_name}**에 도착했습니다.")
@@ -797,7 +854,6 @@ def show_arrival_dialog(target_name, veh_no):
             st.session_state.arrival_action = None
             st.rerun(scope="app")
 
-# 하차 정류장 변경 팝업창 (모바일에서도 오른쪽 원형 종 버튼 고정)
 @st.dialog("도착 알람 설정")
 def show_change_target_dialog(stations, cur_ord, cur_target_ord, r_no, theme):
     upcoming = [s for s in stations if s["ord"] > cur_ord]
@@ -1082,55 +1138,104 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, 
     st.markdown(f'<div class="subway-box"><div class="{track_cls}">{"".join(html_parts)}</div></div>', unsafe_allow_html=True)
 
 # ==========================================
-# 3. API 호출 함수 (GPS 좌표 포함)
+# 3. API 호출 함수 (재시도 포함으로 일시 오류 방지)
 # ==========================================
 def call_tago_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
     params["_type"] = "json"
     params["numOfRows"] = 500
-    try:
-        res = requests.get(url, params=params, timeout=timeout)
-        data = res.json()
-        if not isinstance(data, dict): return []
-        response = data.get("response")
-        if not isinstance(response, dict): return []
-        body = response.get("body")
-        if not isinstance(body, dict): return []
-        items = body.get("items")
-        if not isinstance(items, dict) or "item" not in items: return []
-        item = items["item"]
-        return item if isinstance(item, list) else [item]
-    except Exception:
-        return []
+    for attempt in range(2):
+        try:
+            res = requests.get(url, params=params, timeout=timeout)
+            data = res.json()
+            if not isinstance(data, dict):
+                continue
+            response = data.get("response")
+            if not isinstance(response, dict):
+                continue
+            body = response.get("body")
+            if not isinstance(body, dict):
+                continue
+            items = body.get("items")
+            if not isinstance(items, dict) or "item" not in items:
+                return []
+            item = items["item"]
+            return item if isinstance(item, list) else [item]
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.35)
+    return None  # 통신 실패 시 None 반환
 
 def call_seoul_api(url, params, timeout=15):
     params["serviceKey"] = API_KEY
     params["resultType"] = "json"
-    try:
-        res = requests.get(url, params=params, timeout=timeout)
-        data = res.json()
-        if not isinstance(data, dict): return []
-        body = data.get("msgBody")
-        if not isinstance(body, dict): return []
-        items = body.get("itemList")
-        if not items: return []
-        return items if isinstance(items, list) else [items]
-    except Exception:
-        return []
+    for attempt in range(2):
+        try:
+            res = requests.get(url, params=params, timeout=timeout)
+            data = res.json()
+            if not isinstance(data, dict):
+                continue
+            body = data.get("msgBody")
+            if not isinstance(body, dict):
+                continue
+            items = body.get("itemList")
+            if not items:
+                return []
+            return items if isinstance(items, list) else [items]
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.35)
+    return None  # 통신 실패 시 None 반환
 
+# 시/도 -> 시/군 계층 구조로 도시 목록 반환
 @st.cache_data(ttl=3600)
-def get_cities():
-    cities = {"서울특별시": "SEOUL"}
-    items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getCtyCodeList", {})
+def get_grouped_cities():
+    grouped = {p: {} for p in PROVINCE_ORDER}
+    grouped["서울"]["서울특별시"] = "SEOUL"
+    city_to_prov = {"서울특별시": "서울"}
+
+    items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getCtyCodeList", {}) or []
     for item in items:
-        cities[item["cityname"]] = item["citycode"]
-    return cities
+        cname = str(item.get("cityname", "")).strip()
+        ccode = str(item.get("citycode", "")).strip()
+        if not cname or not ccode:
+            continue
+        prefix = ccode[:2]
+        prov = PROVINCE_PREFIX_MAP.get(prefix, "기타")
+        if prov not in grouped:
+            grouped[prov] = {}
+        grouped[prov][cname] = ccode
+        city_to_prov[cname] = prov
+
+    # 비어있는 시/도 제거 및 가나다순 정렬
+    result = {}
+    for p in PROVINCE_ORDER + [k for k in grouped.keys() if k not in PROVINCE_ORDER]:
+        if grouped.get(p):
+            result[p] = dict(sorted(grouped[p].items()))
+    return result, city_to_prov
+
+# 역지오코딩 텍스트에서 (시/도, 시/군) 자동 매칭
+def match_region_from_text(addr_text, grouped_cities):
+    if not addr_text:
+        return None, None
+    # 1. 세부 시/군 이름 우선 매칭 (예: 군산시 -> 군산)
+    for prov, cmap in grouped_cities.items():
+        for cname in cmap.keys():
+            short = re.sub(r"(특별시|광역시|특별자치시|특별자치도|시|군)$", "", cname)
+            if cname in addr_text or (len(short) >= 2 and short in addr_text):
+                return prov, cname
+    # 2. 시/도 이름 매칭
+    for prov, cmap in grouped_cities.items():
+        if prov in addr_text:
+            first_city = next(iter(cmap.keys()))
+            return prov, first_city
+    return None, None
 
 @st.cache_data(ttl=3600)
 def get_routes(city_code, bus_num):
     q = str(bus_num).strip()
     if city_code == "SEOUL":
-        items = call_seoul_api("http://ws.bus.go.kr/api/rest/busRouteInfo/getBusRouteList", {"strSrch": q})
+        items = call_seoul_api("http://ws.bus.go.kr/api/rest/busRouteInfo/getBusRouteList", {"strSrch": q}) or []
         routes = [
             {
                 "raw_no": str(r.get("busRouteNm", "")).strip(),
@@ -1141,7 +1246,7 @@ def get_routes(city_code, bus_num):
             for r in items
         ]
     else:
-        items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getRouteNoList", {"cityCode": city_code, "routeNo": q})
+        items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getRouteNoList", {"cityCode": city_code, "routeNo": q}) or []
         routes = [
             {
                 "raw_no": str(r.get("routeno", "")).strip(),
@@ -1168,7 +1273,7 @@ def get_routes(city_code, bus_num):
 @st.cache_data(ttl=3600)
 def get_stations(city_code, route_id):
     if city_code == "SEOUL":
-        items = call_seoul_api("http://ws.bus.go.kr/api/rest/busRouteInfo/getStaionByRoute", {"busRouteId": route_id})
+        items = call_seoul_api("http://ws.bus.go.kr/api/rest/busRouteInfo/getStaionByRoute", {"busRouteId": route_id}) or []
         return [
             {
                 "name": s.get("stationNm"),
@@ -1180,7 +1285,7 @@ def get_stations(city_code, route_id):
             for s in items
         ]
     else:
-        items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getRouteAcctoThrghSttnList", {"cityCode": city_code, "routeId": route_id})
+        items = call_tago_api("http://apis.data.go.kr/1613000/BusRouteInfoInqireService/getRouteAcctoThrghSttnList", {"cityCode": city_code, "routeId": route_id}) or []
         return [
             {
                 "name": s.get("nodenm"),
@@ -1192,10 +1297,11 @@ def get_stations(city_code, route_id):
             for s in items
         ]
 
-def get_bus_locations(city_code, route_id, station_map):
+# 버스 위치 조회 + 일시적 빈 응답 시 직전 정상 데이터 유지 (최대 2회)
+def get_bus_locations_safe(city_code, route_id, station_map):
     if city_code == "SEOUL":
         items = call_seoul_api("http://ws.bus.go.kr/api/rest/buspos/getBusPosByRtid", {"busRouteId": route_id})
-        return [
+        buses = [
             {
                 "veh_no": str(b.get("plainNo", "차량정보없음")),
                 "ord": int(b.get("sectOrd", 0)),
@@ -1205,10 +1311,10 @@ def get_bus_locations(city_code, route_id, station_map):
                 "lon": safe_float(b.get("gpsX"))
             }
             for b in items
-        ]
+        ] if items is not None else None
     else:
         items = call_tago_api("http://apis.data.go.kr/1613000/BusLcInfoInqireService/getRouteAcctoBusLcList", {"cityCode": city_code, "routeId": route_id})
-        return [
+        buses = [
             {
                 "veh_no": str(b.get("vehicleno", "차량정보없음")),
                 "ord": int(b.get("nodeord", 0)),
@@ -1218,9 +1324,25 @@ def get_bus_locations(city_code, route_id, station_map):
                 "lon": safe_float(b.get("gpslong"))
             }
             for b in items
-        ]
+        ] if items is not None else None
 
-# 목표 정류장 기준 도착 예정 시간(분) 조회
+    cache_key = f"{city_code}_{route_id}"
+    last_cache = st.session_state.setdefault("last_buses_cache", {})
+    miss_count = st.session_state.setdefault("buses_miss_count", {})
+
+    if buses:
+        last_cache[cache_key] = buses
+        miss_count[cache_key] = 0
+        return buses
+    else:
+        # 통신 실패(None)이거나 일시적 빈 배열일 때 직전 데이터가 있으면 최대 2회까지 유지
+        prev_buses = last_cache.get(cache_key)
+        cnt = miss_count.get(cache_key, 0) + 1
+        miss_count[cache_key] = cnt
+        if prev_buses and (buses is None or cnt <= 2):
+            return prev_buses
+        return []
+
 def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
     if not target_station or diff <= 0:
         return None
@@ -1233,7 +1355,7 @@ def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
                 "http://ws.bus.go.kr/api/rest/arrive/getArrInfoByRoute",
                 {"stId": st_id, "busRouteId": route_id, "ord": str(target_station["ord"])},
                 timeout=5
-            )
+            ) or []
             for item in items:
                 for slot in ("1", "2"):
                     plain = str(item.get(f"plainNo{slot}", "")).strip()
@@ -1249,7 +1371,7 @@ def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
                 "http://apis.data.go.kr/1613000/ArvlInfoInqireService/getSttnAcctoSpcifyRouteBusArvlPrearngeInfoList",
                 {"cityCode": city_code, "nodeId": node_id, "routeId": route_id},
                 timeout=5
-            )
+            ) or []
             for item in items:
                 prev_cnt = item.get("arrprevstationcnt")
                 arr_sec = item.get("arrtime")
@@ -1260,7 +1382,6 @@ def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
         return None
     return None
 
-# 알림 즉시 시작 헬퍼 함수
 def start_monitoring(city_code, route_id, route_name, target_name, target_ord, selected_bus, station_map, stations, theme):
     st.session_state.city_code = city_code
     st.session_state.route_id = route_id
@@ -1311,7 +1432,7 @@ def live_monitoring_panel():
             unsafe_allow_html=True
         )
 
-    buses = get_bus_locations(city_code, route_id, station_map)
+    buses = get_bus_locations_safe(city_code, route_id, station_map)
     sorted_buses = sorted(buses, key=lambda b: (-b["ord"], b["veh_no"]))
 
     found_bus = None
@@ -1428,7 +1549,6 @@ def live_monitoring_panel():
                 st.session_state.arrival_action = None
                 st.rerun()
 
-        # 실시간 지도 연계 토글
         if st.toggle("🗺️ 실시간 지도 보기", key="show_live_map"):
             render_route_map(
                 stations, cur_ord, target_ord, b_lat, b_lon, theme,
@@ -1451,7 +1571,7 @@ def live_monitoring_panel():
     """, unsafe_allow_html=True)
 
 # ==========================================
-# 5. 설정 화면 부분 갱신 블록
+# 5. 설정 화면 부분 갱신 블록 (2단계 지역 선택 + 자동 위치 감지)
 # ==========================================
 @st.fragment
 def setup_panel():
@@ -1462,21 +1582,56 @@ def setup_panel():
     qp_lat = safe_float(st.query_params.get("lat", None))
     qp_lon = safe_float(st.query_params.get("lon", None))
     qp_gps_auto = st.query_params.get("gps_auto", None)
+    qp_init_lat = safe_float(st.query_params.get("init_lat", None))
+    qp_init_lon = safe_float(st.query_params.get("init_lon", None))
+    qp_init_loc = st.query_params.get("init_loc", None)
+
+    grouped_cities, city_to_prov = get_grouped_cities()
+
+    # 최초 접속 시 자동 위치 감지 처리
+    if qp_init_lat and qp_init_lon:
+        st.session_state.user_lat = qp_init_lat
+        st.session_state.user_lon = qp_init_lon
+        addr_txt = reverse_geocode_region(qp_init_lat, qp_init_lon)
+        m_prov, m_city = match_region_from_text(addr_txt, grouped_cities)
+        if m_prov and m_city:
+            st.session_state.auto_prov = m_prov
+            st.session_state.auto_city = m_city
+        st.session_state.auto_loc_done = True
+        st.query_params.pop("init_lat", None)
+        st.query_params.pop("init_lon", None)
+    elif qp_init_loc:
+        st.session_state.auto_loc_done = True
+        st.query_params.pop("init_loc", None)
+    elif not st.session_state.get("auto_loc_done", False) and not qp_city:
+        request_initial_location_js()
 
     if qp_lat and qp_lon:
         st.session_state.user_lat = qp_lat
         st.session_state.user_lon = qp_lon
 
-    cities = get_cities()
-    city_names = list(cities.keys())
-    city_idx = city_names.index(qp_city) if qp_city in city_names else 0
+    # 기본 시/도 및 시/군 결정
+    prov_list = list(grouped_cities.keys())
+    default_city = qp_city or st.session_state.get("auto_city", "서울특별시")
+    default_prov = city_to_prov.get(default_city, st.session_state.get("auto_prov", "서울"))
+    prov_idx = prov_list.index(default_prov) if default_prov in prov_list else 0
 
-    col1, col2 = st.columns(2)
-    with col1:
-        selected_city = st.selectbox("1. 지역 선택", city_names, index=city_idx)
-        city_code = cities[selected_city]
-    with col2:
-        bus_num = st.text_input("2. 버스 번호", value=qp_bus, placeholder="예: 143, 401")
+    col_p, col_c = st.columns(2)
+    with col_p:
+        selected_prov = st.selectbox("1. 시/도 선택", prov_list, index=prov_idx)
+    sub_cities = list(grouped_cities[selected_prov].keys())
+
+    with col_c:
+        if len(sub_cities) == 1:
+            selected_city = sub_cities[0]
+            st.selectbox("세부 지역", sub_cities, index=0, disabled=True)
+        else:
+            c_idx = sub_cities.index(default_city) if default_city in sub_cities else 0
+            selected_city = st.selectbox("세부 지역 (시/군)", sub_cities, index=c_idx)
+
+    city_code = grouped_cities[selected_prov][selected_city]
+
+    bus_num = st.text_input("2. 버스 번호", value=qp_bus, placeholder="예: 143, 340, 급행05")
 
     if bus_num:
         routes = get_routes(city_code, bus_num)
@@ -1499,7 +1654,7 @@ def setup_panel():
             if stations:
                 station_map = {s["ord"]: s["name"] for s in stations}
                 st_coord_map = {s["ord"]: (s.get("lat"), s.get("lon")) for s in stations}
-                cur_buses = get_bus_locations(city_code, route_id, station_map)
+                cur_buses = get_bus_locations_safe(city_code, route_id, station_map)
 
                 bus_at_ord = {}
                 for b in cur_buses:
@@ -1524,7 +1679,6 @@ def setup_panel():
                     approaching_buses = [b for b in cur_buses if b["ord"] <= target_ord]
                     approaching_buses.sort(key=lambda b: target_ord - b["ord"])
 
-                    # GPS 자동 선택 콜백 처리
                     if qp_gps_auto == "1" and qp_lat and qp_lon and approaching_buses:
                         st.query_params.pop("gps_auto", None)
                         best_bus = None
