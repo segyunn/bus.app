@@ -6,8 +6,15 @@ import re
 import math
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode
+
+try:
+    from streamlit_geolocation import streamlit_geolocation
+    HAS_GEO = True
+except ImportError:
+    HAS_GEO = False
 
 # Streamlit Cloud Secrets 우선 사용 (로컬 테스트 시 기본값 사용)
 API_KEY = st.secrets.get(
@@ -18,7 +25,6 @@ KST = timezone(timedelta(hours=9))
 
 st.set_page_config(page_title="버스 하차 알리미", page_icon="🚌", layout="centered")
 
-# TAGO citycode 앞 2자리 기준 시/도 매핑
 PROVINCE_PREFIX_MAP = {
     "11": "서울", "21": "부산", "22": "대구", "23": "인천",
     "24": "광주", "25": "대전", "26": "울산", "12": "세종",
@@ -53,6 +59,8 @@ def get_last4(veh_no):
     return str(veh_no)[-4:]
 
 def format_bus_label(veh_no, is_low=False):
+    if veh_no == "GPS":
+        return "내 위치"
     last4 = get_last4(veh_no)
     return f"{last4} 저상" if is_low else last4
 
@@ -147,70 +155,60 @@ def scroll_to_top():
     </script>
     """, height=0)
 
-# 최초 접속 시 자동으로 현재 위치(GPS) 요청 JS (부모 창 navigator 우선 사용)
-def request_initial_location_js():
+# 화면 꺼짐 방지(Wake Lock) + 브라우저 알림 권한 요청
+def keep_screen_awake():
     components.html("""
     <script>
-        (function() {
+        (async function() {
             try {
-                const win = window.parent || window;
-                const url = new URL(win.location.href);
-                if (url.searchParams.has("init_lat") || url.searchParams.has("init_loc")) return;
-                const geo = (win.navigator && win.navigator.geolocation) ? win.navigator.geolocation : navigator.geolocation;
-                if (!geo) {
-                    url.searchParams.set("init_loc", "none");
-                    win.location.replace(url.toString());
-                    return;
+                if ('wakeLock' in navigator) {
+                    await navigator.wakeLock.request('screen');
                 }
-                geo.getCurrentPosition(
-                    function(pos) {
-                        url.searchParams.set("init_lat", pos.coords.latitude.toFixed(5));
-                        url.searchParams.set("init_lon", pos.coords.longitude.toFixed(5));
-                        win.location.replace(url.toString());
-                    },
-                    function(err) {
-                        url.searchParams.set("init_loc", "denied");
-                        win.location.replace(url.toString());
-                    },
-                    { enableHighAccuracy: false, timeout: 7000, maximumAge: 300000 }
-                );
+                if ('Notification' in window && Notification.permission === 'default') {
+                    Notification.requestPermission();
+                }
             } catch (e) {}
         })();
     </script>
     """, height=0)
 
-# 4단계 버튼 클릭 시 GPS 위치 요청 JS
-def request_phone_gps():
-    components.html("""
+# 알림음 + 진동 + 브라우저 알림 통합 발송
+def trigger_alert(title_text, body_text):
+    safe_title = json.dumps(title_text)
+    safe_body = json.dumps(body_text)
+    components.html(f"""
     <script>
-        try {
-            const win = window.parent || window;
-            const geo = (win.navigator && win.navigator.geolocation) ? win.navigator.geolocation : navigator.geolocation;
-            if (!geo) {
-                alert("이 브라우저에서는 위치 정보를 지원하지 않습니다.");
-            } else {
-                geo.getCurrentPosition(
-                    function(pos) {
-                        const url = new URL(win.location.href);
-                        url.searchParams.set("lat", pos.coords.latitude.toFixed(6));
-                        url.searchParams.set("lon", pos.coords.longitude.toFixed(6));
-                        url.searchParams.set("gps_auto", "1");
-                        win.location.href = url.toString();
-                    },
-                    function(err) {
-                        alert("위치 정보를 가져오지 못했습니다. 브라우저 위치 권한을 허용해 주세요.");
-                    },
-                    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-                );
-            }
-        } catch (e) {}
+        try {{
+            // 1. 2톤 알림음
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const notes = [659.25, 880.00];
+            notes.forEach((freq, i) => {{
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'triangle';
+                osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.25);
+                gain.gain.setValueAtTime(0.4, ctx.currentTime + i * 0.25);
+                gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + i * 0.25 + 0.4);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start(ctx.currentTime + i * 0.25);
+                osc.stop(ctx.currentTime + i * 0.25 + 0.45);
+            }});
+            // 2. 진동 (안드로이드)
+            if (navigator.vibrate) {{
+                navigator.vibrate([300, 150, 300]);
+            }}
+            // 3. 브라우저 알림 (허용된 경우)
+            if ('Notification' in window && Notification.permission === 'granted') {{
+                new Notification({safe_title}, {{ body: {safe_body} }});
+            }}
+        }} catch (e) {{}}
     </script>
     """, height=0)
 
-# GPS 좌표 -> 한국어 주소 역지오코딩 (BigDataCloud 우선 + Nominatim 예비)
+# GPS 좌표 -> 한국어 주소 역지오코딩
 @st.cache_data(ttl=1800)
 def reverse_geocode_region(lat, lon):
-    # 1순위: BigDataCloud (빠르고 무료, 클라우드 차단 없음)
     try:
         res = requests.get(
             "https://api.bigdatacloud.net/data/reverse-geocode-client",
@@ -223,8 +221,7 @@ def reverse_geocode_region(lat, lon):
             data.get("locality", ""),
             data.get("principalSubdivision", "")
         ]
-        admin_list = data.get("localityInfo", {}).get("administrative", [])
-        for a in admin_list:
+        for a in data.get("localityInfo", {}).get("administrative", []):
             if a.get("name"):
                 parts.append(a["name"])
         text = " ".join([p for p in parts if p])
@@ -232,8 +229,6 @@ def reverse_geocode_region(lat, lon):
             return text
     except Exception:
         pass
-
-    # 2순위: OpenStreetMap Nominatim
     try:
         res = requests.get(
             "https://nominatim.openstreetmap.org/reverse",
@@ -243,20 +238,12 @@ def reverse_geocode_region(lat, lon):
         )
         data = res.json()
         addr = data.get("address", {})
-        candidates = [
-            addr.get("city", ""),
-            addr.get("county", ""),
-            addr.get("town", ""),
-            addr.get("province", ""),
-            addr.get("state", ""),
-            data.get("display_name", "")
-        ]
-        return " ".join([c for c in candidates if c])
+        return " ".join([addr.get(k, "") for k in ("city", "county", "town", "province", "state") if addr.get(k)])
     except Exception:
         return ""
 
-# 실시간 인터랙티브 지도 렌더링 (OpenStreetMap 무료 타일)
-def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, user_lat=None, user_lon=None, height=280):
+# 실시간 지도 렌더링 (현재 위치 + 하차 정류장 자동 축척 fitBounds 적용)
+def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, user_lat=None, user_lon=None, is_gps_mode=False, height=290):
     pts = []
     target_pt = None
     cur_st_pt = None
@@ -277,7 +264,9 @@ def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, use
 
     pts_json = json.dumps(pts, ensure_ascii=False)
     target_json = json.dumps(target_pt, ensure_ascii=False)
-    user_json = json.dumps([user_lat, user_lon] if (user_lat and user_lon) else None)
+    user_json = json.dumps([user_lat, user_lon] if (user_lat and user_lon and not is_gps_mode) else None)
+    main_icon = "📍" if is_gps_mode else "🚌"
+    main_popup = "내 현재 위치 (GPS)" if is_gps_mode else "현재 버스 위치"
 
     map_html = f"""
     <!DOCTYPE html>
@@ -300,7 +289,7 @@ def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, use
             const busLat = {b_lat};
             const busLon = {b_lon};
 
-            const map = L.map('map', {{ zoomControl: true }}).setView([busLat, busLon], 14);
+            const map = L.map('map', {{ zoomControl: true }});
             L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
                 maxZoom: 19,
                 attribution: '&copy; OpenStreetMap'
@@ -315,9 +304,11 @@ def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, use
                 }}).bindPopup(p[2]).addTo(map);
             }});
 
+            const boundsPts = [[busLat, busLon]];
             if (targetPt) {{
-                const targetIcon = L.divIcon({{ className: 'emoji-pin', html: '🔔', iconSize: [24, 24], iconAnchor: [12, 12] }});
+                const targetIcon = L.divIcon({{ className: 'emoji-pin', html: '🔔', iconSize: [26, 26], iconAnchor: [13, 13] }});
                 L.marker([targetPt[0], targetPt[1]], {{ icon: targetIcon }}).bindPopup('하차: ' + targetPt[2]).addTo(map);
+                boundsPts.push([targetPt[0], targetPt[1]]);
             }}
 
             if (userPt) {{
@@ -325,15 +316,22 @@ def render_route_map(stations, cur_ord, target_ord, bus_lat, bus_lon, theme, use
                 L.marker([userPt[0], userPt[1]], {{ icon: userIcon }}).bindPopup('내 위치').addTo(map);
             }}
 
-            const busIcon = L.divIcon({{ className: 'emoji-pin', html: '🚌', iconSize: [26, 26], iconAnchor: [13, 13] }});
-            L.marker([busLat, busLon], {{ icon: busIcon }}).bindPopup('현재 버스 위치').addTo(map);
+            const busIcon = L.divIcon({{ className: 'emoji-pin', html: '{main_icon}', iconSize: [26, 26], iconAnchor: [13, 13] }});
+            L.marker([busLat, busLon], {{ icon: busIcon }}).bindPopup('{main_popup}').addTo(map);
+
+            // 현재 위치와 하차 정류장이 한눈에 들어오도록 자동 축척
+            if (boundsPts.length >= 2) {{
+                map.fitBounds(boundsPts, {{ padding: [42, 42], maxZoom: 16 }});
+            }} else {{
+                map.setView([busLat, busLon], 15);
+            }}
         </script>
     </body>
     </html>
     """
     components.html(map_html, height=height)
 
-# 기본 + 모바일 최적화 + 도착 알람 설정 팝업 CSS
+# 기본 + 모바일 최적화 + 부드러운 전환 애니메이션 CSS
 st.markdown("""
 <style>
 :root {
@@ -443,121 +441,61 @@ st.markdown("""
     gap: 0rem !important;
 }
 
-.tl-row {
-    display: flex;
-    align-items: center;
-    min-height: 46px;
-}
+.tl-row { display: flex; align-items: center; min-height: 46px; }
 .tl-line-col {
-    position: relative;
-    width: 24px;
-    height: 46px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    margin-right: 8px;
+    position: relative; width: 24px; height: 46px;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-right: 8px;
 }
 .tl-vline {
-    position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 3.5px;
-    background: var(--bus-line);
-    z-index: 1;
+    position: absolute; left: 50%; transform: translateX(-50%);
+    width: 3.5px; background: var(--bus-line); z-index: 1;
 }
 .tl-vline-full { top: 0; bottom: 0; }
 .tl-vline-first { top: 50%; bottom: 0; }
 .tl-vline-last { top: 0; bottom: 50%; }
 .tl-dot {
-    position: relative;
-    z-index: 2;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: white;
-    border: 2.5px solid var(--bus-main);
+    position: relative; z-index: 2; width: 10px; height: 10px;
+    border-radius: 50%; background: white; border: 2.5px solid var(--bus-main);
     box-sizing: border-box;
 }
-.tl-dot.active {
-    width: 13px;
-    height: 13px;
-    background: #f59e0b;
-    border: 2.5px solid #d97706;
-}
+.tl-dot.active { width: 13px; height: 13px; background: #f59e0b; border: 2.5px solid #d97706; }
 .tl-name {
-    flex: 1;
-    font-size: 0.9rem;
-    font-weight: 500;
-    color: #1e293b;
-    line-height: 1.25;
-    padding-right: 6px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 1; font-size: 0.9rem; font-weight: 500; color: #1e293b;
+    line-height: 1.25; padding-right: 6px; overflow: hidden; text-overflow: ellipsis;
 }
-.tl-name.active {
-    font-weight: 800;
-    color: #0f172a;
-}
-.tl-meta {
-    font-size: 0.78rem;
-    color: #64748b;
-    white-space: nowrap;
-}
+.tl-name.active { font-weight: 800; color: #0f172a; }
+.tl-meta { font-size: 0.78rem; color: #64748b; white-space: nowrap; }
 
 [data-testid="stDialog"] [class*="st-key-chg_st_"] button {
-    width: 34px !important;
-    height: 34px !important;
-    min-height: 34px !important;
-    padding: 0 !important;
-    border-radius: 50% !important;
-    border: 1px solid #e2e8f0 !important;
-    background: #ffffff !important;
-    font-size: 0.95rem !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
+    width: 34px !important; height: 34px !important; min-height: 34px !important;
+    padding: 0 !important; border-radius: 50% !important;
+    border: 1px solid #e2e8f0 !important; background: #ffffff !important;
+    font-size: 0.95rem !important; display: flex !important;
+    align-items: center !important; justify-content: center !important;
 }
 [data-testid="stDialog"] [class*="st-key-chg_st_"] button[kind="primary"] {
-    background: #fef3c7 !important;
-    border-color: #f59e0b !important;
+    background: #fef3c7 !important; border-color: #f59e0b !important;
 }
 
 .remain-stops {
-    font-size: 2.15rem;
-    font-weight: 800;
-    color: #0f172a;
-    line-height: 1.15;
-    margin-top: 2px;
+    font-size: 2.15rem; font-weight: 800; color: #0f172a;
+    line-height: 1.15; margin-top: 2px;
 }
 .remain-time {
-    font-size: 1.15rem;
-    font-weight: 700;
-    color: #475569;
-    margin-top: 2px;
+    font-size: 1.12rem; font-weight: 700; color: #475569; margin-top: 2px;
 }
 
 .stop-status-box {
-    background: var(--bus-bg);
-    border: 1px solid var(--bus-border);
-    color: #0f172a;
-    text-align: center;
-    font-size: 1.02rem;
-    font-weight: 700;
-    padding: 13px 16px;
-    border-radius: 12px;
-    margin: 10px 0 14px 0;
+    background: var(--bus-bg); border: 1px solid var(--bus-border);
+    color: #0f172a; text-align: center; font-size: 1.02rem; font-weight: 700;
+    padding: 13px 16px; border-radius: 12px; margin: 10px 0 14px 0;
 }
 
 .passed-box {
-    background: #fef3c7;
-    border: 1px solid #fcd34d;
-    color: #92400e;
-    text-align: center;
-    padding: 14px 16px;
-    border-radius: 12px;
-    margin: 10px 0 14px 0;
-    line-height: 1.5;
+    background: #fef3c7; border: 1px solid #fcd34d; color: #92400e;
+    text-align: center; padding: 14px 16px; border-radius: 12px;
+    margin: 10px 0 14px 0; line-height: 1.5;
 }
 .passed-box .passed-title { font-weight: 800; font-size: 0.98rem; }
 .passed-box .passed-stop { font-weight: 700; font-size: 0.95rem; margin-top: 2px; }
@@ -565,206 +503,139 @@ st.markdown("""
 .svg-desktop { display: block; }
 .svg-mobile { display: none; }
 
+/* 부드러운 애니메이션 (과한 튐 제거 + 10초 진행 프로그레스 바) */
 @keyframes pulse-alert {
-    0% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.7); transform: scale(1); }
-    50% { box-shadow: 0 0 0 14px rgba(255, 59, 48, 0); transform: scale(1.015); }
-    100% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0); transform: scale(1); }
+    0% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.55); }
+    50% { box-shadow: 0 0 0 10px rgba(255, 59, 48, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0); }
 }
-@keyframes slide-station {
-    0% { opacity: 0.35; transform: translateX(32px); }
+@keyframes smooth-fade-slide {
+    0% { opacity: 0.65; transform: translateX(10px); }
     100% { opacity: 1; transform: translateX(0); }
 }
-@keyframes pop-current {
-    0% { transform: scale(0.8); opacity: 0.6; }
-    50% { transform: scale(1.18); opacity: 1; }
-    100% { transform: scale(1); opacity: 1; }
+@keyframes smooth-pulse-dot {
+    0% { box-shadow: 0 0 0 0 rgba(56, 109, 232, 0.45); }
+    70% { box-shadow: 0 0 0 9px rgba(56, 109, 232, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(56, 109, 232, 0); }
 }
 @keyframes arrow-wave {
-    0%, 100% { opacity: 0.2; transform: translateX(-2px); }
-    45% { opacity: 1; transform: translateX(2px); }
+    0%, 100% { opacity: 0.25; }
+    50% { opacity: 1; }
 }
-@keyframes spin-slow {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
+@keyframes countdown-bar {
+    0% { width: 0%; }
+    100% { width: 100%; }
 }
 
-.refresh-pill-wrap {
-    display: flex;
-    justify-content: center;
+.refresh-wrap {
     margin-top: 14px;
-}
-.refresh-pill {
-    display: inline-flex;
+    display: flex;
+    flex-direction: column;
     align-items: center;
     gap: 6px;
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
+}
+.refresh-bar-bg {
+    width: 100%;
+    max-width: 240px;
+    height: 4px;
+    background: #e2e8f0;
     border-radius: 999px;
-    padding: 5px 12px;
+    overflow: hidden;
+}
+.refresh-bar-fill {
+    height: 100%;
+    background: var(--bus-main);
+    border-radius: 999px;
+    animation: countdown-bar 10s linear infinite;
+}
+.refresh-text {
     font-size: 0.75rem;
     color: #64748b;
 }
-.refresh-pill svg {
-    width: 13px;
-    height: 13px;
-    color: var(--bus-main);
-    animation: spin-slow 4s linear infinite;
-}
 
-.track-moved { animation: slide-station 0.65s cubic-bezier(0.22, 1, 0.36, 1); }
-.dot-moved { animation: pop-current 0.8s ease-out; }
+.track-moved { animation: smooth-fade-slide 0.45s cubic-bezier(0.25, 1, 0.5, 1); }
+.dot-cur { animation: smooth-pulse-dot 2s infinite; }
 
 .alert-banner {
     background: linear-gradient(135deg, #ff3b30, #d90429);
-    color: white;
-    padding: 20px;
-    border-radius: 16px;
-    text-align: center;
-    animation: pulse-alert 1.4s infinite;
-    margin: 10px 0 14px 0;
+    color: white; padding: 18px; border-radius: 16px; text-align: center;
+    animation: pulse-alert 1.6s infinite; margin: 10px 0 14px 0;
 }
-.alert-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
-.alert-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
+.alert-banner h2 { margin: 0 0 4px 0; color: white; font-size: 1.45rem; }
+.alert-banner p { margin: 0; font-size: 0.98rem; opacity: 0.95; }
 
 .arrive-banner {
     background: linear-gradient(135deg, #00b4d8, #0077b6);
-    color: white;
-    padding: 20px;
-    border-radius: 16px;
-    text-align: center;
+    color: white; padding: 18px; border-radius: 16px; text-align: center;
     margin: 10px 0 14px 0;
 }
-.arrive-banner h2 { margin: 0 0 6px 0; color: white; font-size: 1.5rem; }
-.arrive-banner p { margin: 0; font-size: 1rem; opacity: 0.95; }
+.arrive-banner h2 { margin: 0 0 4px 0; color: white; font-size: 1.45rem; }
+.arrive-banner p { margin: 0; font-size: 0.98rem; opacity: 0.95; }
 
 a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text, a.st-link tspan {
-    cursor: pointer;
-    text-decoration: none !important;
+    cursor: pointer; text-decoration: none !important;
 }
 .st-link:hover circle.main-dot { stroke: #ef4444 !important; stroke-width: 4.5px !important; }
 .st-link:hover text.st-label { fill: #ef4444 !important; font-weight: 800 !important; }
 
 .subway-box {
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 16px;
-    padding: 18px 0;
-    margin: 10px 0 16px 0;
-    overflow: hidden;
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px;
+    padding: 18px 0; margin: 10px 0 16px 0; overflow: hidden;
 }
-.subway-track {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    width: 100%;
-}
+.subway-track { display: flex; align-items: flex-start; justify-content: space-between; width: 100%; }
 .st-node {
-    flex: 1 1 0;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    box-sizing: border-box;
+    flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
+    align-items: center; text-align: center; box-sizing: border-box;
 }
 .st-ellipsis-node {
-    flex: 0.45 1 0;
-    min-width: 28px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    box-sizing: border-box;
+    flex: 0.45 1 0; min-width: 28px; display: flex; flex-direction: column;
+    align-items: center; box-sizing: border-box;
 }
 .st-badge {
-    height: 20px;
-    line-height: 20px;
-    font-size: 0.68rem;
-    font-weight: 700;
-    padding: 0 6px;
-    border-radius: 999px;
-    margin-bottom: 8px;
-    white-space: nowrap;
+    height: 20px; line-height: 20px; font-size: 0.68rem; font-weight: 700;
+    padding: 0 6px; border-radius: 999px; margin-bottom: 8px; white-space: nowrap;
 }
 .badge-cur { background: var(--bus-main); color: white; }
 .badge-target { background: #f59e0b; color: white; }
-.badge-alert { background: #ef4444; color: white; animation: pulse-alert 1.2s infinite; }
+.badge-alert { background: #ef4444; color: white; animation: pulse-alert 1.4s infinite; }
 .badge-arrive { background: #0284c7; color: white; }
 .badge-end { background: #64748b; color: white; }
 .badge-empty { visibility: hidden; }
 
 .st-dot-wrap {
-    position: relative;
-    width: 100%;
-    height: 24px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin-bottom: 8px;
+    position: relative; width: 100%; height: 24px;
+    display: flex; align-items: center; justify-content: center; margin-bottom: 8px;
 }
 .st-line-left, .st-line-right {
-    position: absolute;
-    top: 50%;
-    width: 50%;
-    height: 6px;
-    background: var(--bus-line);
-    transform: translateY(-50%);
-    z-index: 1;
+    position: absolute; top: 50%; width: 50%; height: 6px;
+    background: var(--bus-line); transform: translateY(-50%); z-index: 1;
 }
 .st-line-left { left: 0; }
 .st-line-right { right: 0; }
 .st-line-dashed {
-    position: absolute;
-    top: 50%;
-    left: 0;
-    width: 100%;
-    border-top: 5px dotted #94a3b8;
-    transform: translateY(-50%);
-    z-index: 1;
+    position: absolute; top: 50%; left: 0; width: 100%;
+    border-top: 5px dotted #94a3b8; transform: translateY(-50%); z-index: 1;
 }
 
 .st-dir-flow {
-    position: absolute;
-    right: -16px;
-    top: 50%;
-    transform: translateY(-50%);
-    z-index: 4;
-    display: flex;
-    align-items: center;
-    gap: 1px;
-    background: var(--bus-bg);
-    border: 1.5px solid var(--bus-border);
-    border-radius: 999px;
-    padding: 0 5px 1px 5px;
-    height: 18px;
-    line-height: 16px;
+    position: absolute; right: -16px; top: 50%; transform: translateY(-50%);
+    z-index: 4; display: flex; align-items: center; gap: 1px;
+    background: var(--bus-bg); border: 1.5px solid var(--bus-border);
+    border-radius: 999px; padding: 0 5px 1px 5px; height: 18px; line-height: 16px;
 }
 .st-dir-flow span {
-    color: var(--bus-main);
-    font-size: 13px;
-    font-weight: 900;
-    display: inline-block;
-    animation: arrow-wave 1.2s infinite ease-in-out;
+    color: var(--bus-main); font-size: 13px; font-weight: 900;
+    display: inline-block; animation: arrow-wave 1.5s infinite ease-in-out;
 }
 .st-dir-flow span:nth-child(1) { animation-delay: 0s; }
-.st-dir-flow span:nth-child(2) { animation-delay: 0.2s; }
-.st-dir-flow span:nth-child(3) { animation-delay: 0.4s; }
+.st-dir-flow span:nth-child(2) { animation-delay: 0.25s; }
+.st-dir-flow span:nth-child(3) { animation-delay: 0.5s; }
 
-.st-skip-count {
-    font-size: 0.72rem;
-    font-weight: 700;
-    color: #64748b;
-    margin-top: 2px;
-    white-space: nowrap;
-}
+.st-skip-count { font-size: 0.72rem; font-weight: 700; color: #64748b; margin-top: 2px; white-space: nowrap; }
 
 .st-dot {
-    position: relative;
-    z-index: 2;
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    background: white;
-    border: 4px solid var(--bus-line);
+    position: relative; z-index: 2; width: 15px; height: 15px;
+    border-radius: 50%; background: white; border: 4px solid var(--bus-line);
     box-sizing: border-box;
 }
 .dot-cur { width: 20px; height: 20px; border: 5px solid var(--bus-main); background: var(--bus-bg); }
@@ -774,14 +645,8 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
 .dot-end { width: 17px; height: 17px; border: 4px solid #64748b; }
 
 .st-name {
-    width: 100%;
-    font-size: 0.72rem;
-    color: #334155;
-    line-height: 1.25;
-    padding: 0 3px;
-    box-sizing: border-box;
-    word-break: break-all;
-    overflow-wrap: anywhere;
+    width: 100%; font-size: 0.72rem; color: #334155; line-height: 1.25;
+    padding: 0 3px; box-sizing: border-box; word-break: break-all; overflow-wrap: anywhere;
 }
 .name-bold { font-weight: 800; color: #0f172a; font-size: 0.76rem; }
 .name-alert { font-weight: 800; color: #dc2626; font-size: 0.78rem; }
@@ -793,34 +658,20 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
         padding-right: 0.85rem !important;
     }
     h1 {
-        font-size: 1.55rem !important;
-        margin-top: 0 !important;
-        margin-bottom: 0.25rem !important;
-        line-height: 1.3 !important;
+        font-size: 1.55rem !important; margin-top: 0 !important;
+        margin-bottom: 0.25rem !important; line-height: 1.3 !important;
     }
     .route-no { font-size: 1.35rem; }
     .route-rest { font-size: 0.88rem; }
     .remain-stops { font-size: 1.85rem; }
-    .remain-time { font-size: 1.05rem; }
+    .remain-time { font-size: 1.02rem; }
 
     .svg-desktop { display: none; }
     .svg-mobile { display: block; }
 
-    .subway-box {
-        padding: 14px 2px;
-        margin: 8px 0 14px 0;
-    }
-    .st-badge {
-        height: 18px;
-        line-height: 18px;
-        font-size: 0.58rem;
-        padding: 0 5px;
-        margin-bottom: 6px;
-    }
-    .st-dot-wrap {
-        height: 20px;
-        margin-bottom: 6px;
-    }
+    .subway-box { padding: 14px 2px; margin: 8px 0 14px 0; }
+    .st-badge { height: 18px; line-height: 18px; font-size: 0.58rem; padding: 0 5px; margin-bottom: 6px; }
+    .st-dot-wrap { height: 20px; margin-bottom: 6px; }
     .st-line-left, .st-line-right { height: 5px; }
     .st-line-dashed { border-top-width: 4px; }
     .st-dot { width: 12px; height: 12px; border-width: 3px; }
@@ -829,11 +680,8 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
     .dot-end { width: 14px; height: 14px; border-width: 3.5px; }
 
     .st-dir-flow {
-        right: -11px;
-        height: 14px;
-        line-height: 12px;
-        padding: 0 3px 1px 3px;
-        border-width: 1px;
+        right: -11px; height: 14px; line-height: 12px;
+        padding: 0 3px 1px 3px; border-width: 1px;
     }
     .st-dir-flow span { font-size: 10px; }
 
@@ -845,27 +693,6 @@ a.st-link, a.st-link:hover, a.st-link:visited, a.st-link:active, a.st-link text,
 }
 </style>
 """, unsafe_allow_html=True)
-
-def play_chime():
-    chime_js = """
-    <script>
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const notes = [659.25, 880.00];
-        notes.forEach((freq, i) => {
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.25);
-            gain.gain.setValueAtTime(0.4, ctx.currentTime + i * 0.25);
-            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + i * 0.25 + 0.4);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start(ctx.currentTime + i * 0.25);
-            osc.stop(ctx.currentTime + i * 0.25 + 0.45);
-        });
-    </script>
-    """
-    components.html(chime_js, height=0)
 
 @st.dialog("정류장 도착")
 def show_arrival_dialog(target_name, veh_no):
@@ -892,7 +719,7 @@ def show_change_target_dialog(stations, cur_ord, cur_target_ord, r_no, theme):
         st.info("변경할 수 있는 다음 정류장이 없습니다.")
         return
 
-    st.markdown('<div class="dlg-sub">도착 1개 전, 도착 시 알려드려요.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="dlg-sub">설정한 정거장 전, 도착 시 알려드려요.</div>', unsafe_allow_html=True)
     badge_lbl = theme.get("label", "일반")
     st.markdown(
         f'<div class="dlg-route-bar">'
@@ -1072,7 +899,9 @@ def render_clickable_zigzag_svg(stations, bus_at_ord, picked_ord, selected_city,
 # ==========================================
 # 2. 지하철 스타일 일직선 진행 바
 # ==========================================
-def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, moved=False):
+def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, moved=False, alert_steps=None):
+    if alert_steps is None:
+        alert_steps = [1]
     n = len(stations)
     ord_to_idx = {s["ord"]: i for i, s in enumerate(stations)}
     cur_idx = ord_to_idx.get(cur_ord, 0)
@@ -1105,9 +934,9 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, 
         items.append(("st", idx_val))
 
     bus_label = format_bus_label(veh_no, is_low)
+    icon_prefix = "📍" if veh_no == "GPS" else "🚌"
     html_parts = []
     total = len(items)
-    moved_dot_cls = " dot-moved" if moved else ""
 
     for pos, (kind, val) in enumerate(items):
         if kind == "dots":
@@ -1126,14 +955,14 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, 
         s_name = html.escape(stations[s_idx]["name"])
 
         if s_idx == cur_idx and s_idx == target_idx:
-            badge = f'<div class="st-badge badge-arrive">🚌 {bus_label}</div>'
-            dot = f'<div class="st-dot dot-arrive{moved_dot_cls}"></div>'
+            badge = f'<div class="st-badge badge-arrive">{icon_prefix} {bus_label}</div>'
+            dot = '<div class="st-dot dot-arrive"></div>'
             name_cls = "st-name name-bold"
         elif s_idx == cur_idx:
-            badge = f'<div class="st-badge badge-cur">🚌 {bus_label}</div>'
-            dot = f'<div class="st-dot dot-cur{moved_dot_cls}"></div>'
+            badge = f'<div class="st-badge badge-cur">{icon_prefix} {bus_label}</div>'
+            dot = '<div class="st-dot dot-cur"></div>'
             name_cls = "st-name name-bold"
-        elif s_idx == target_idx and diff == 1:
+        elif s_idx == target_idx and (diff in alert_steps):
             badge = '<div class="st-badge badge-alert">🚨 하차</div>'
             dot = '<div class="st-dot dot-alert"></div>'
             name_cls = "st-name name-alert"
@@ -1171,7 +1000,7 @@ def render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=False, 
 # ==========================================
 # 3. API 호출 함수
 # ==========================================
-def call_tago_api(url, params, timeout=15):
+def call_tago_api(url, params, timeout=10):
     params["serviceKey"] = API_KEY
     params["_type"] = "json"
     params["numOfRows"] = 500
@@ -1179,43 +1008,36 @@ def call_tago_api(url, params, timeout=15):
         try:
             res = requests.get(url, params=params, timeout=timeout)
             data = res.json()
-            if not isinstance(data, dict):
-                continue
+            if not isinstance(data, dict): continue
             response = data.get("response")
-            if not isinstance(response, dict):
-                continue
+            if not isinstance(response, dict): continue
             body = response.get("body")
-            if not isinstance(body, dict):
-                continue
+            if not isinstance(body, dict): continue
             items = body.get("items")
-            if not isinstance(items, dict) or "item" not in items:
-                return []
+            if not isinstance(items, dict) or "item" not in items: return []
             item = items["item"]
             return item if isinstance(item, list) else [item]
         except Exception:
             if attempt == 0:
-                time.sleep(0.35)
+                time.sleep(0.25)
     return None
 
-def call_seoul_api(url, params, timeout=15):
+def call_seoul_api(url, params, timeout=10):
     params["serviceKey"] = API_KEY
     params["resultType"] = "json"
     for attempt in range(2):
         try:
             res = requests.get(url, params=params, timeout=timeout)
             data = res.json()
-            if not isinstance(data, dict):
-                continue
+            if not isinstance(data, dict): continue
             body = data.get("msgBody")
-            if not isinstance(body, dict):
-                continue
+            if not isinstance(body, dict): continue
             items = body.get("itemList")
-            if not items:
-                return []
+            if not items: return []
             return items if isinstance(items, list) else [items]
         except Exception:
             if attempt == 0:
-                time.sleep(0.35)
+                time.sleep(0.25)
     return None
 
 @st.cache_data(ttl=3600)
@@ -1253,8 +1075,7 @@ def match_region_from_text(addr_text, grouped_cities):
                 return prov, cname
     for prov, cmap in grouped_cities.items():
         if prov in addr_text:
-            first_city = next(iter(cmap.keys()))
-            return prov, first_city
+            return prov, next(iter(cmap.keys()))
     return None, None
 
 @st.cache_data(ttl=3600)
@@ -1368,17 +1189,16 @@ def get_bus_locations_safe(city_code, route_id, station_map):
         return []
 
 def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
-    if not target_station or diff <= 0:
+    if not target_station or diff <= 0 or veh_no == "GPS":
         return None
     try:
         if city_code == "SEOUL":
             st_id = target_station.get("st_id", "")
-            if not st_id:
-                return None
+            if not st_id: return None
             items = call_seoul_api(
                 "http://ws.bus.go.kr/api/rest/arrive/getArrInfoByRoute",
                 {"stId": st_id, "busRouteId": route_id, "ord": str(target_station["ord"])},
-                timeout=5
+                timeout=4
             ) or []
             for item in items:
                 for slot in ("1", "2"):
@@ -1389,12 +1209,11 @@ def get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff):
                             return max(1, round(int(sec_val) / 60))
         else:
             node_id = target_station.get("node_id", "")
-            if not node_id:
-                return None
+            if not node_id: return None
             items = call_tago_api(
                 "http://apis.data.go.kr/1613000/ArvlInfoInqireService/getSttnAcctoSpcifyRouteBusArvlPrearngeInfoList",
                 {"cityCode": city_code, "nodeId": node_id, "routeId": route_id},
-                timeout=5
+                timeout=4
             ) or []
             for item in items:
                 prev_cnt = item.get("arrprevstationcnt")
@@ -1422,7 +1241,6 @@ def start_monitoring(city_code, route_id, route_name, target_name, target_ord, s
     st.session_state.monitoring = True
     st.rerun(scope="app")
 
-# 맨 처음으로 완전 초기화 함수
 def reset_to_home():
     st.query_params.clear()
     st.session_state.monitoring = False
@@ -1432,7 +1250,7 @@ def reset_to_home():
     st.rerun(scope="app")
 
 # ==========================================
-# 4. 실시간 알림 부분 갱신 블록 (15초마다 갱신)
+# 4. 실시간 알림 부분 갱신 블록 (10초마다 갱신)
 # ==========================================
 @st.fragment(run_every=10)
 def live_monitoring_panel():
@@ -1446,8 +1264,10 @@ def live_monitoring_panel():
     stations = st.session_state.stations
     theme = st.session_state.theme
     silent_mode = (st.session_state.arrival_action == "continue_silent")
+    is_gps_mode = (selected_bus == "GPS")
 
     apply_theme_css(theme)
+    keep_screen_awake()
 
     if "번 " in route_name:
         r_no, r_rest = route_name.split("번 ", 1)
@@ -1465,27 +1285,15 @@ def live_monitoring_panel():
             unsafe_allow_html=True
         )
 
-    buses = get_bus_locations_safe(city_code, route_id, station_map)
-    sorted_buses = sorted(buses, key=lambda b: (-b["ord"], b["veh_no"]))
-
-    found_bus = None
-    candidates = []
-    for b in sorted_buses:
-        veh_no = b["veh_no"]
-        cur_ord = b["ord"]
-        diff = target_ord - cur_ord
-        if selected_bus != "AUTO":
-            if veh_no == selected_bus:
-                found_bus = (veh_no, cur_ord, b["sttn_name"], diff, b.get("is_low", False), b.get("lat"), b.get("lon"))
-                break
-        else:
-            if diff >= 0:
-                candidates.append((diff, veh_no, cur_ord, b["sttn_name"], b.get("is_low", False), b.get("lat"), b.get("lon")))
-
-    if not found_bus and candidates:
-        candidates.sort()
-        diff, veh_no, cur_ord, sttn_name, is_low, b_lat, b_lon = candidates[0]
-        found_bus = (veh_no, cur_ord, sttn_name, diff, is_low, b_lat, b_lon)
+    # 알림 시점 다중 선택 (1, 2, 3정거장 전 모두 선택 가능)
+    alert_steps = st.multiselect(
+        "⏰ 알림 시점 (중복 선택 가능)",
+        options=[1, 2, 3],
+        default=st.session_state.get("alert_steps", [1]),
+        format_func=lambda x: f"{x}정거장 전",
+        key="alert_steps_widget"
+    )
+    st.session_state.alert_steps = alert_steps if alert_steps else [1]
 
     def stop_alarm():
         st.session_state.monitoring = False
@@ -1493,8 +1301,64 @@ def live_monitoring_panel():
         st.session_state.arrival_action = None
         st.rerun(scope="app")
 
+    found_bus = None
+    sorted_buses = []
+    gps_dist_m = None
+
+    # 모드 A: 내 휴대폰 GPS 직접 추적 모드
+    if is_gps_mode:
+        if HAS_GEO:
+            loc = streamlit_geolocation()
+            if loc and loc.get("latitude") and loc.get("longitude"):
+                st.session_state.user_lat = float(loc["latitude"])
+                st.session_state.user_lon = float(loc["longitude"])
+
+        u_lat = st.session_state.get("user_lat")
+        u_lon = st.session_state.get("user_lon")
+
+        if u_lat and u_lon:
+            nearest_st = None
+            min_d = float("inf")
+            for s in stations:
+                if s.get("lat") and s.get("lon"):
+                    d = haversine_m(u_lat, u_lon, s["lat"], s["lon"])
+                    if d < min_d:
+                        min_d = d
+                        nearest_st = s
+            if nearest_st:
+                cur_ord = nearest_st["ord"]
+                diff = target_ord - cur_ord
+                target_st = next((s for s in stations if s["ord"] == target_ord), None)
+                if target_st and target_st.get("lat") and target_st.get("lon"):
+                    gps_dist_m = int(haversine_m(u_lat, u_lon, target_st["lat"], target_st["lon"]))
+                found_bus = ("GPS", cur_ord, nearest_st["name"], diff, False, u_lat, u_lon)
+        else:
+            st.info("📍 위 위치 아이콘을 눌러 휴대폰 GPS 권한을 허용해 주세요.")
+    # 모드 B: 버스 정보시스템(BIS) 추적 모드
+    else:
+        buses = get_bus_locations_safe(city_code, route_id, station_map)
+        sorted_buses = sorted(buses, key=lambda b: (-b["ord"], b["veh_no"]))
+        candidates = []
+        for b in sorted_buses:
+            veh_no = b["veh_no"]
+            cur_ord = b["ord"]
+            diff = target_ord - cur_ord
+            if selected_bus != "AUTO":
+                if veh_no == selected_bus:
+                    found_bus = (veh_no, cur_ord, b["sttn_name"], diff, b.get("is_low", False), b.get("lat"), b.get("lon"))
+                    break
+            else:
+                if diff >= 0:
+                    candidates.append((diff, veh_no, cur_ord, b["sttn_name"], b.get("is_low", False), b.get("lat"), b.get("lon")))
+
+        if not found_bus and candidates:
+            candidates.sort()
+            diff, veh_no, cur_ord, sttn_name, is_low, b_lat, b_lon = candidates[0]
+            found_bus = (veh_no, cur_ord, sttn_name, diff, is_low, b_lat, b_lon)
+
     if not found_bus:
-        st.warning("현재 목적지 정류장 방면으로 다가오는 버스가 없습니다.")
+        if not is_gps_mode:
+            st.warning("현재 목적지 정류장 방면으로 다가오는 버스가 없습니다.")
         if st.button("알림 정지", use_container_width=True):
             stop_alarm()
     else:
@@ -1503,28 +1367,17 @@ def live_monitoring_panel():
         moved = (st.session_state.prev_cur_ord is not None and st.session_state.prev_cur_ord != cur_ord)
         st.session_state.prev_cur_ord = cur_ord
 
-        render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=is_low, moved=moved)
+        render_subway_progress(stations, cur_ord, target_ord, veh_no, is_low=is_low, moved=moved, alert_steps=st.session_state.alert_steps)
 
         target_station = next((s for s in stations if s["ord"] == target_ord), None)
 
         if silent_mode:
             c_left, c_right = st.columns([6.5, 3.5], vertical_alignment="center")
             with c_left:
-                st.markdown(f'<div class="stop-status-box" style="margin:0;">🔕 {html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="stop-status-box" style="margin:0;">🔕 {html.escape(cur_name)} 부근</div>', unsafe_allow_html=True)
             with c_right:
                 if st.button("알림 정지", key="stop_silent", use_container_width=True):
                     stop_alarm()
-        elif diff == 1:
-            st.markdown(f"""
-            <div class="alert-banner">
-                <h2>잠시 후 도착</h2>
-                <p>{html.escape(target_name)}까지 한 정거장 남았습니다.</p>
-            </div>
-            """, unsafe_allow_html=True)
-            play_chime()
-            st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
-            if st.button("알림 정지", key="stop_diff1", use_container_width=True):
-                stop_alarm()
         elif diff == 0:
             st.markdown(f"""
             <div class="arrive-banner">
@@ -1532,25 +1385,42 @@ def live_monitoring_panel():
                 <p>{html.escape(target_name)}에 도착했습니다.</p>
             </div>
             """, unsafe_allow_html=True)
-            play_chime()
+            trigger_alert("정류장 도착", f"{target_name}에 도착했습니다.")
             show_arrival_dialog(target_name, veh_no)
             if st.button("알림 정지", key="stop_diff0", use_container_width=True):
                 stop_alarm()
-        elif diff > 1:
+        elif diff > 0:
+            # 선택한 알림 시점(1, 2, 3정거장 전)에 해당하면 경고 배너 + 알림 발송
+            if diff in st.session_state.alert_steps:
+                st.markdown(f"""
+                <div class="alert-banner">
+                    <h2>잠시 후 도착 ({diff}정거장 전)</h2>
+                    <p>{html.escape(target_name)}까지 {diff}정거장 남았습니다.</p>
+                </div>
+                """, unsafe_allow_html=True)
+                trigger_alert("하차 준비", f"{target_name}까지 {diff}정거장 남았습니다.")
+
             eta_min = get_arrival_eta_min(city_code, route_id, target_station, veh_no, diff)
             c_metric, c_stop = st.columns([6.5, 3.5], vertical_alignment="center")
             with c_metric:
                 if st.button(f"{target_name}까지", key="btn_change_target"):
                     show_change_target_dialog(stations, cur_ord, target_ord, r_no, theme)
-                eta_html = f'<div class="remain-time">{eta_min}분 후</div>' if eta_min is not None else ""
+                sub_info = ""
+                if is_gps_mode and gps_dist_m is not None:
+                    dist_str = f"{gps_dist_m/1000:.1f}km" if gps_dist_m >= 1000 else f"{gps_dist_m}m"
+                    sub_info = f'<div class="remain-time">직선거리 약 {dist_str}</div>'
+                elif eta_min is not None:
+                    sub_info = f'<div class="remain-time">{eta_min}분 후</div>'
                 st.markdown(
-                    f'<div class="remain-stops">{diff} 정거장 전</div>{eta_html}',
+                    f'<div class="remain-stops">{diff} 정거장 전</div>{sub_info}',
                     unsafe_allow_html=True
                 )
             with c_stop:
                 if st.button("알림 정지", key="stop_main", use_container_width=True):
                     stop_alarm()
-            st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} 정차</div>', unsafe_allow_html=True)
+
+            status_suffix = "부근 (내 GPS)" if is_gps_mode else "정차"
+            st.markdown(f'<div class="stop-status-box">{html.escape(cur_name)} {status_suffix}</div>', unsafe_allow_html=True)
         else:
             st.markdown(
                 f'<div class="passed-box">'
@@ -1562,44 +1432,41 @@ def live_monitoring_panel():
             if st.button("알림 정지", key="stop_passed", use_container_width=True):
                 stop_alarm()
 
-        cur_bus_idx = next((i for i, b in enumerate(sorted_buses) if b["veh_no"] == veh_no), None)
-        prev_bus = sorted_buses[cur_bus_idx - 1] if (cur_bus_idx is not None and cur_bus_idx > 0) else None
-        next_bus = sorted_buses[cur_bus_idx + 1] if (cur_bus_idx is not None and cur_bus_idx < len(sorted_buses) - 1) else None
+        if not is_gps_mode and sorted_buses:
+            cur_bus_idx = next((i for i, b in enumerate(sorted_buses) if b["veh_no"] == veh_no), None)
+            prev_bus = sorted_buses[cur_bus_idx - 1] if (cur_bus_idx is not None and cur_bus_idx > 0) else None
+            next_bus = sorted_buses[cur_bus_idx + 1] if (cur_bus_idx is not None and cur_bus_idx < len(sorted_buses) - 1) else None
 
-        col_next, col_prev = st.columns(2)
-        with col_next:
-            next_label = f"◀ 다음 버스 ({format_bus_label(next_bus['veh_no'], next_bus.get('is_low', False))})" if next_bus else "◀ 다음 버스 없음"
-            if st.button(next_label, key="btn_next_bus", disabled=(next_bus is None), use_container_width=True):
-                st.session_state.selected_bus = next_bus["veh_no"]
-                st.session_state.prev_cur_ord = None
-                st.session_state.arrival_action = None
-                st.rerun()
-        with col_prev:
-            prev_label = f"이전 버스 ({format_bus_label(prev_bus['veh_no'], prev_bus.get('is_low', False))}) ▶" if prev_bus else "이전 버스 없음 ▶"
-            if st.button(prev_label, key="btn_prev_bus", disabled=(prev_bus is None), use_container_width=True):
-                st.session_state.selected_bus = prev_bus["veh_no"]
-                st.session_state.prev_cur_ord = None
-                st.session_state.arrival_action = None
-                st.rerun()
+            col_next, col_prev = st.columns(2)
+            with col_next:
+                next_label = f"◀ 다음 버스 ({format_bus_label(next_bus['veh_no'], next_bus.get('is_low', False))})" if next_bus else "◀ 다음 버스 없음"
+                if st.button(next_label, key="btn_next_bus", disabled=(next_bus is None), use_container_width=True):
+                    st.session_state.selected_bus = next_bus["veh_no"]
+                    st.session_state.prev_cur_ord = None
+                    st.session_state.arrival_action = None
+                    st.rerun()
+            with col_prev:
+                prev_label = f"이전 버스 ({format_bus_label(prev_bus['veh_no'], prev_bus.get('is_low', False))}) ▶" if prev_bus else "이전 버스 없음 ▶"
+                if st.button(prev_label, key="btn_prev_bus", disabled=(prev_bus is None), use_container_width=True):
+                    st.session_state.selected_bus = prev_bus["veh_no"]
+                    st.session_state.prev_cur_ord = None
+                    st.session_state.arrival_action = None
+                    st.rerun()
 
         if st.toggle("🗺️ 실시간 지도 보기", key="show_live_map"):
             render_route_map(
                 stations, cur_ord, target_ord, b_lat, b_lon, theme,
                 user_lat=st.session_state.get("user_lat"),
                 user_lon=st.session_state.get("user_lon"),
+                is_gps_mode=is_gps_mode,
                 height=290
             )
 
     now_str = datetime.now(KST).strftime('%H:%M:%S')
     st.markdown(f"""
-    <div class="refresh-pill-wrap">
-        <div class="refresh-pill">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <polyline points="21 3 21 9 15 9" />
-            </svg>
-            <span>최근 갱신 {now_str} (10초 마다 갱신)</span>
-        </div>
+    <div class="refresh-wrap">
+        <div class="refresh-bar-bg"><div class="refresh-bar-fill"></div></div>
+        <div class="refresh-text">최근 갱신 {now_str} · 10초마다 자동 갱신</div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -1612,41 +1479,35 @@ def setup_panel():
     qp_bus = st.query_params.get("bus", "")
     qp_route = st.query_params.get("route", None)
     qp_pick = st.query_params.get("pick", None)
-    qp_lat = safe_float(st.query_params.get("lat", None))
-    qp_lon = safe_float(st.query_params.get("lon", None))
-    qp_gps_auto = st.query_params.get("gps_auto", None)
-    qp_init_lat = safe_float(st.query_params.get("init_lat", None))
-    qp_init_lon = safe_float(st.query_params.get("init_lon", None))
-    qp_init_loc = st.query_params.get("init_loc", None)
 
     grouped_cities, city_to_prov = get_grouped_cities()
     prov_list = list(grouped_cities.keys())
 
-    # 최초 접속 시 자동 위치 감지 -> session_state 강제 반영
-    if qp_init_lat and qp_init_lon:
-        st.session_state.user_lat = qp_init_lat
-        st.session_state.user_lon = qp_init_lon
-        addr_txt = reverse_geocode_region(qp_init_lat, qp_init_lon)
-        m_prov, m_city = match_region_from_text(addr_txt, grouped_cities)
-        if m_prov and m_city:
-            st.session_state["sel_prov"] = m_prov
-            st.session_state["sel_city"] = m_city
-            st.session_state["auto_prov"] = m_prov
-            st.session_state["auto_city"] = m_city
-        st.session_state.auto_loc_done = True
-        st.query_params.pop("init_lat", None)
-        st.query_params.pop("init_lon", None)
-    elif qp_init_loc:
-        st.session_state.auto_loc_done = True
-        st.query_params.pop("init_loc", None)
-    elif not st.session_state.get("auto_loc_done", False) and not qp_city:
-        request_initial_location_js()
+    # 정식 GPS 컴포넌트로 현재 위치 불러오기 (지역 자동 설정 + GPS 추적에 공통 사용)
+    if HAS_GEO:
+        c_geo_lbl, c_geo_btn = st.columns([7.8, 2.2], vertical_alignment="center")
+        with c_geo_lbl:
+            if st.session_state.get("user_lat"):
+                st.caption(f"📍 현재 위치 연결됨 ({st.session_state.get('auto_city', 'GPS 수신 완료')})")
+            else:
+                st.caption("📍 오른쪽 아이콘을 누르면 내 위치로 지역이 자동 설정됩니다.")
+        with c_geo_btn:
+            loc = streamlit_geolocation()
+            if loc and loc.get("latitude") and loc.get("longitude"):
+                lat_val = float(loc["latitude"])
+                lon_val = float(loc["longitude"])
+                if st.session_state.get("user_lat") != lat_val or st.session_state.get("user_lon") != lon_val:
+                    st.session_state.user_lat = lat_val
+                    st.session_state.user_lon = lon_val
+                    addr_txt = reverse_geocode_region(lat_val, lon_val)
+                    m_prov, m_city = match_region_from_text(addr_txt, grouped_cities)
+                    if m_prov and m_city:
+                        st.session_state["sel_prov"] = m_prov
+                        st.session_state["sel_city"] = m_city
+                        st.session_state["auto_prov"] = m_prov
+                        st.session_state["auto_city"] = m_city
+                        st.rerun()
 
-    if qp_lat and qp_lon:
-        st.session_state.user_lat = qp_lat
-        st.session_state.user_lon = qp_lon
-
-    # URL 파라미터(노선도 클릭 복귀 시)로 들어온 지역이 있으면 동기화
     if qp_city and qp_city in city_to_prov:
         p_from_qp = city_to_prov[qp_city]
         if st.session_state.get("last_qp_city") != qp_city:
@@ -1654,7 +1515,6 @@ def setup_panel():
             st.session_state["sel_city"] = qp_city
             st.session_state["last_qp_city"] = qp_city
 
-    # session_state 기본값 보정
     if st.session_state.get("sel_prov") not in prov_list:
         st.session_state["sel_prov"] = st.session_state.get("auto_prov", "서울")
         if st.session_state["sel_prov"] not in prov_list:
@@ -1697,6 +1557,7 @@ def setup_panel():
             theme = get_bus_theme(selected_city, route_obj["raw_no"], route_obj["route_type"])
             apply_theme_css(theme)
 
+            # 정류장 목록 + 버스 위치 병렬 호출로 로딩 시간 단축
             stations = get_stations(city_code, route_id)
             if stations:
                 station_map = {s["ord"]: s["name"] for s in stations}
@@ -1713,7 +1574,6 @@ def setup_panel():
                     if cand_ord in station_map:
                         picked_ord = cand_ord
 
-                # 하차 정류장이 선택되었으면 3번 노선도 바로 위에 '내가 탄 버스 선택' 표시
                 if picked_ord is not None:
                     target_ord = picked_ord
                     target_name = station_map[target_ord]
@@ -1722,37 +1582,34 @@ def setup_panel():
                     approaching_buses = [b for b in cur_buses if b["ord"] <= target_ord]
                     approaching_buses.sort(key=lambda b: target_ord - b["ord"])
 
-                    if qp_gps_auto == "1" and qp_lat and qp_lon and approaching_buses:
-                        st.query_params.pop("gps_auto", None)
-                        best_bus = None
-                        best_dist = float("inf")
-                        for b in approaching_buses:
-                            b_lat = b.get("lat") or st_coord_map.get(b["ord"], (None, None))[0]
-                            b_lon = b.get("lon") or st_coord_map.get(b["ord"], (None, None))[1]
-                            if b_lat and b_lon:
-                                d = haversine_m(qp_lat, qp_lon, b_lat, b_lon)
-                                if d < best_dist:
-                                    best_dist = d
-                                    best_bus = b
-                        chosen_veh = best_bus["veh_no"] if best_bus else "AUTO"
-                        start_monitoring(city_code, route_id, route_name, target_name, target_ord, chosen_veh, station_map, stations, theme)
-
                     st.subheader(f"내가 탄 버스 선택 ({len(approaching_buses)}대 운행중)")
-                    st.caption("👇 버스를 클릭하면 바로 하차 알림이 시작됩니다.")
+                    st.caption("👇 버스 또는 내 휴대폰 GPS 추적을 선택하면 바로 알림이 시작됩니다.")
 
-                    if not approaching_buses:
-                        st.warning("현재 이 정류장 이전 구간에 운행 중인 버스가 없습니다.")
-                        if st.button("✨ 자동 감시로 알림 시작하기", type="primary", use_container_width=True):
-                            start_monitoring(city_code, route_id, route_name, target_name, target_ord, "AUTO", station_map, stations, theme)
-                    else:
-                        c_gps, c_auto = st.columns(2)
-                        with c_gps:
-                            if st.button("📍 내 위치로 자동 선택", type="primary", use_container_width=True):
-                                request_phone_gps()
-                        with c_auto:
-                            if st.button("✨ 목적지 가장 가까운 버스", use_container_width=True):
-                                start_monitoring(city_code, route_id, route_name, target_name, target_ord, "AUTO", station_map, stations, theme)
+                    c_gps_mode, c_auto = st.columns(2)
+                    with c_gps_mode:
+                        if st.button("📱 내 휴대폰 GPS로 추적", type="primary", use_container_width=True):
+                            start_monitoring(city_code, route_id, route_name, target_name, target_ord, "GPS", station_map, stations, theme)
+                    with c_auto:
+                        if st.button("✨ 가장 가까운 버스 추적", use_container_width=True):
+                            u_lat = st.session_state.get("user_lat")
+                            u_lon = st.session_state.get("user_lon")
+                            chosen_veh = "AUTO"
+                            if u_lat and u_lon and approaching_buses:
+                                best_bus = None
+                                best_dist = float("inf")
+                                for b in approaching_buses:
+                                    b_lat = b.get("lat") or st_coord_map.get(b["ord"], (None, None))[0]
+                                    b_lon = b.get("lon") or st_coord_map.get(b["ord"], (None, None))[1]
+                                    if b_lat and b_lon:
+                                        d = haversine_m(u_lat, u_lon, b_lat, b_lon)
+                                        if d < best_dist:
+                                            best_dist = d
+                                            best_bus = b
+                                if best_bus:
+                                    chosen_veh = best_bus["veh_no"]
+                            start_monitoring(city_code, route_id, route_name, target_name, target_ord, chosen_veh, station_map, stations, theme)
 
+                    if approaching_buses:
                         box_height = min(210, ((len(approaching_buses) + 1) // 2) * 52 + 24)
                         with st.container(height=box_height):
                             for i in range(0, len(approaching_buses), 2):
@@ -1792,7 +1649,6 @@ if "scroll_to_top" not in st.session_state:
 if "arrival_action" not in st.session_state:
     st.session_state.arrival_action = None
 
-# 상단 제목 + 초기화 버튼
 c_title, c_reset = st.columns([7.4, 2.6], vertical_alignment="center")
 with c_title:
     st.title("버스 하차 알리미")
