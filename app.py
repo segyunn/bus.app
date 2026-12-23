@@ -60,36 +60,46 @@ def wrap_station_name(name, line_len=6, max_lines=3):
         text = text[cut:].strip()
     return lines
 
-# 지역 + 노선 유형별 실제 버스 테마 색상 반환
+# 지역 + 노선 유형별 실제 버스 테마 색상 및 배지 라벨 반환
 def get_bus_theme(selected_city, route_no, route_type):
     no = str(route_no)
     rt = str(route_type)
     city = str(selected_city)
 
+    # 1. 급행 / 광역 / 직행좌석 (빨강)
     if any(k in no for k in ["급행", "M", "G"]) or any(k in rt for k in ["급행", "광역", "직행", "좌석"]) or (city == "서울특별시" and rt == "6"):
-        return {"main": "#dc2626", "line": "#f87171", "bg": "#fee2e2", "border": "#fca5a5"}
+        label = "급행" if ("급행" in no or "급행" in rt) else "광역"
+        return {"main": "#E03131", "line": "#F06565", "bg": "#FFF0F0", "border": "#FFA8A8", "label": label}
 
+    # 2. 서울특별시 (실제 서울 버스 색상)
     if city == "서울특별시":
-        if rt == "3":
-            return {"main": "#2563eb", "line": "#74b3e7", "bg": "#dbeafe", "border": "#93c5fd"}
-        elif rt in ("4", "2"):
-            return {"main": "#16a34a", "line": "#6ee7b7", "bg": "#dcfce7", "border": "#86efac"}
-        elif rt == "5":
-            return {"main": "#ca8a04", "line": "#facc15", "bg": "#fef9c3", "border": "#fde047"}
-        elif rt == "1":
-            return {"main": "#0284c7", "line": "#38bdf8", "bg": "#e0f2fe", "border": "#7dd3fc"}
+        if rt == "3":  # 간선 (파랑)
+            return {"main": "#386DE8", "line": "#749BF0", "bg": "#EDF2FF", "border": "#BAC8FF", "label": "간선"}
+        elif rt == "4":  # 지선 (실제 서울 지선 초록)
+            return {"main": "#53B332", "line": "#84CC6B", "bg": "#F0FAE9", "border": "#B7E4A6", "label": "지선"}
+        elif rt == "2":  # 마을 (초록)
+            return {"main": "#53B332", "line": "#84CC6B", "bg": "#F0FAE9", "border": "#B7E4A6", "label": "마을"}
+        elif rt == "5":  # 순환 (노랑)
+            return {"main": "#E5A50A", "line": "#F2C94C", "bg": "#FFFBEB", "border": "#FDE68A", "label": "순환"}
+        elif rt == "1":  # 공항 (하늘)
+            return {"main": "#1C7ED6", "line": "#5CACEE", "bg": "#E7F5FF", "border": "#A5D8FF", "label": "공항"}
 
-    if "지선" in rt or "마을" in rt:
-        return {"main": "#16a34a", "line": "#6ee7b7", "bg": "#dcfce7", "border": "#86efac"}
+    # 3. 전국 지선 / 마을 / 순환
+    if "지선" in rt:
+        return {"main": "#53B332", "line": "#84CC6B", "bg": "#F0FAE9", "border": "#B7E4A6", "label": "지선"}
+    if "마을" in rt:
+        return {"main": "#53B332", "line": "#84CC6B", "bg": "#F0FAE9", "border": "#B7E4A6", "label": "마을"}
     if "순환" in rt:
-        return {"main": "#ca8a04", "line": "#facc15", "bg": "#fef9c3", "border": "#fde047"}
+        return {"main": "#E5A50A", "line": "#F2C94C", "bg": "#FFFBEB", "border": "#FDE68A", "label": "순환"}
 
+    # 4. 지역별 일반버스 색상
     if "군산" in city:
-        return {"main": "#ea580c", "line": "#fb923c", "bg": "#ffedd5", "border": "#fdba74"}
+        return {"main": "#E85D22", "line": "#F28C5E", "bg": "#FFF4ED", "border": "#FDBA74", "label": "일반"}
     if "전주" in city:
-        return {"main": "#65a30d", "line": "#a3e635", "bg": "#ecfccb", "border": "#bef264"}
+        return {"main": "#7CB342", "line": "#A4CF6E", "bg": "#F4FBE8", "border": "#C5E1A5", "label": "일반"}
 
-    return {"main": "#2563eb", "line": "#74b3e7", "bg": "#dbeafe", "border": "#93c5fd"}
+    # 5. 기본 일반버스
+    return {"main": "#386DE8", "line": "#749BF0", "bg": "#EDF2FF", "border": "#BAC8FF", "label": "일반"}
 
 def apply_theme_css(theme):
     st.markdown(f"""
@@ -116,14 +126,14 @@ def scroll_to_top():
     </script>
     """, height=0)
 
-# 기본 + 모바일 최적화 CSS
+# 기본 + 모바일 최적화 + 도착 알람 설정 팝업 CSS
 st.markdown("""
 <style>
 :root {
-    --bus-main: #2563eb;
-    --bus-line: #74b3e7;
-    --bus-bg: #dbeafe;
-    --bus-border: #93c5fd;
+    --bus-main: #386DE8;
+    --bus-line: #749BF0;
+    --bus-bg: #EDF2FF;
+    --bus-border: #BAC8FF;
 }
 
 /* 새로고침 시 화면 흐려짐 제거 */
@@ -176,6 +186,119 @@ st.markdown("""
 }
 .st-key-btn_change_target button:hover {
     color: var(--bus-main) !important;
+}
+
+/* 도착 알람 설정 팝업 (세로 타임라인 스타일) */
+.dlg-sub {
+    text-align: center;
+    color: #64748b;
+    font-size: 0.88rem;
+    margin-top: -8px;
+    margin-bottom: 14px;
+}
+.dlg-route-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid #f1f5f9;
+    margin-bottom: 4px;
+}
+.dlg-route-badge {
+    color: white;
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 5px;
+    line-height: 1.3;
+}
+.dlg-route-no {
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #0f172a;
+}
+.tl-row {
+    display: flex;
+    align-items: center;
+    min-height: 46px;
+    border-bottom: 1px solid #f1f5f9;
+}
+.tl-line-col {
+    position: relative;
+    width: 24px;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-right: 8px;
+}
+.tl-vline {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 3.5px;
+    background: var(--bus-line);
+    z-index: 1;
+}
+.tl-vline-full { top: 0; bottom: 0; }
+.tl-vline-first { top: 50%; bottom: 0; }
+.tl-vline-last { top: 0; bottom: 50%; }
+.tl-dot {
+    position: relative;
+    z-index: 2;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: white;
+    border: 2.5px solid var(--bus-main);
+    box-sizing: border-box;
+}
+.tl-dot.active {
+    width: 13px;
+    height: 13px;
+    background: #f59e0b;
+    border: 2.5px solid #d97706;
+}
+.tl-name {
+    flex: 1;
+    font-size: 0.92rem;
+    font-weight: 500;
+    color: #1e293b;
+    line-height: 1.25;
+    padding-right: 6px;
+}
+.tl-name.active {
+    font-weight: 800;
+    color: #0f172a;
+}
+.tl-meta {
+    font-size: 0.8rem;
+    color: #64748b;
+    white-space: nowrap;
+}
+
+/* 팝업 안의 원형 종 버튼 및 행 간격 밀착 */
+[data-testid="stDialog"] [data-testid="stVerticalBlock"] {
+    gap: 0rem !important;
+}
+[data-testid="stDialog"] [class*="st-key-chg_st_"] button {
+    width: 34px !important;
+    height: 34px !important;
+    min-height: 34px !important;
+    padding: 0 !important;
+    border-radius: 50% !important;
+    border: 1px solid #e2e8f0 !important;
+    background: #ffffff !important;
+    font-size: 0.95rem !important;
+    margin: auto !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+[data-testid="stDialog"] [class*="st-key-chg_st_"] button[kind="primary"] {
+    background: #fef3c7 !important;
+    border-color: #f59e0b !important;
 }
 
 /* 남은 정거장 / 남은 시간 표시 */
@@ -551,30 +674,62 @@ def show_arrival_dialog(target_name, veh_no):
             st.session_state.arrival_action = None
             st.rerun(scope="app")
 
-# 하차 정류장 변경 팝업창 (다음 정차 정류장 ~ 종점)
-@st.dialog("하차 정류장 변경")
-def show_change_target_dialog(stations, cur_ord, cur_target_ord):
+# 하차 정류장 변경 팝업창 (사진 스타일: 세로 타임라인 + 우측 원형 종 버튼)
+@st.dialog("도착 알람 설정")
+def show_change_target_dialog(stations, cur_ord, cur_target_ord, r_no, theme):
     upcoming = [s for s in stations if s["ord"] > cur_ord]
     if not upcoming:
         st.info("변경할 수 있는 다음 정류장이 없습니다.")
         return
 
-    st.caption("지나간 정류장은 제외하고 다음 정류장부터 종점까지 표시됩니다.")
-    with st.container(height=360):
-        for s in upcoming:
+    st.markdown('<div class="dlg-sub">도착 1개 전, 도착 시 알려드려요.</div>', unsafe_allow_html=True)
+    badge_lbl = theme.get("label", "일반")
+    st.markdown(
+        f'<div class="dlg-route-bar">'
+        f'<span class="dlg-route-badge" style="background:{theme["main"]};">{html.escape(badge_lbl)}</span>'
+        f'<span class="dlg-route-no">{html.escape(r_no)}</span>'
+        f'</div>',
+        unsafe_allow_html=True
+    )
+
+    total_up = len(upcoming)
+    with st.container(height=380, border=False):
+        for idx, s in enumerate(upcoming):
             diff_s = s["ord"] - cur_ord
             is_cur_target = (s["ord"] == cur_target_ord)
-            label = f"🔔 {s['name']} ({diff_s}정거장 후)" if is_cur_target else f"{s['name']} ({diff_s}정거장 후)"
-            if st.button(
-                label,
-                key=f"chg_st_{s['ord']}",
-                type="primary" if is_cur_target else "secondary",
-                use_container_width=True
-            ):
-                st.session_state.target_ord = s["ord"]
-                st.session_state.target_name = s["name"]
-                st.session_state.arrival_action = None
-                st.rerun(scope="app")
+
+            if total_up == 1:
+                vline_html = ""
+            elif idx == 0:
+                vline_html = '<div class="tl-vline tl-vline-first"></div>'
+            elif idx == total_up - 1:
+                vline_html = '<div class="tl-vline tl-vline-last"></div>'
+            else:
+                vline_html = '<div class="tl-vline tl-vline-full"></div>'
+
+            dot_cls = "tl-dot active" if is_cur_target else "tl-dot"
+            name_cls = "tl-name active" if is_cur_target else "tl-name"
+
+            c_info, c_bell = st.columns([8.2, 1.8], vertical_alignment="center")
+            with c_info:
+                st.markdown(
+                    f'<div class="tl-row">'
+                    f'<div class="tl-line-col">{vline_html}<div class="{dot_cls}"></div></div>'
+                    f'<div class="{name_cls}">{html.escape(s["name"])}</div>'
+                    f'<div class="tl-meta">{diff_s}정거장</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+            with c_bell:
+                if st.button(
+                    "🔔",
+                    key=f"chg_st_{s['ord']}",
+                    type="primary" if is_cur_target else "secondary",
+                ):
+                    st.session_state.target_ord = s["ord"]
+                    st.session_state.target_name = s["name"]
+                    st.session_state.arrival_action = None
+                    st.rerun(scope="app")
 
 # ==========================================
 # 1. 부드러운 곡선 S자 노선도 SVG (밑줄 제거)
@@ -1026,7 +1181,6 @@ def live_monitoring_panel():
         )
 
     buses = get_bus_locations(city_code, route_id, station_map)
-    # 전체 운행 버스를 앞차(ord 큰 순) -> 뒷차(ord 작은 순) 순으로 정렬
     sorted_buses = sorted(buses, key=lambda b: (-b["ord"], b["veh_no"]))
 
     found_bus = None
@@ -1102,7 +1256,7 @@ def live_monitoring_panel():
             c_metric, c_stop = st.columns([6.5, 3.5], vertical_alignment="center")
             with c_metric:
                 if st.button(f"{target_name}까지", key="btn_change_target"):
-                    show_change_target_dialog(stations, cur_ord, target_ord)
+                    show_change_target_dialog(stations, cur_ord, target_ord, r_no, theme)
                 eta_html = f'<div class="remain-time">{eta_min}분 후</div>' if eta_min is not None else ""
                 st.markdown(
                     f'<div class="remain-stops">{diff} 정거장 전</div>{eta_html}',
@@ -1123,7 +1277,6 @@ def live_monitoring_panel():
             if st.button("알림 정지", key="stop_passed", use_container_width=True):
                 stop_alarm()
 
-        # 노선도 방향에 맞춰 왼쪽=다음 버스(뒷차), 오른쪽=이전 버스(앞차)
         cur_bus_idx = next((i for i, b in enumerate(sorted_buses) if b["veh_no"] == veh_no), None)
         prev_bus = sorted_buses[cur_bus_idx - 1] if (cur_bus_idx is not None and cur_bus_idx > 0) else None
         next_bus = sorted_buses[cur_bus_idx + 1] if (cur_bus_idx is not None and cur_bus_idx < len(sorted_buses) - 1) else None
